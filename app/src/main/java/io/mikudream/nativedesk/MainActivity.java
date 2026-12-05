@@ -39,8 +39,8 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
         label(column,"外屏通知中心（可选）：仅显示当前用户的通知，不显示秘密通知、锁屏内容或私密正文。它不是手机的系统快捷设置面板。",15);
         action(column,"管理通知使用权",()->{ try{ startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }catch(RuntimeException unavailable){ Toast.makeText(this,"请在系统设置内搜索通知使用权",Toast.LENGTH_LONG).show(); }});
         android.content.SharedPreferences dock=getSharedPreferences("dock",MODE_PRIVATE);
-        for(String[] opt:new String[][]{{"autohide","Dock 闲置 3 秒后收起（悬停或点按展开）"},{"control_drag","鼠标从外屏状态栏右侧三分之一下拉，打开 EXB 控制中心"},{"notification_drag","鼠标从外屏状态栏左侧三分之一下拉，打开外屏通知"}}){
-            CheckBox box=new CheckBox(this); box.setText(opt[1]); box.setChecked(dock.getBoolean(opt[0],"control_drag".equals(opt[0])));
+        for(String[] opt:new String[][]{{"hide_external_icons","隐藏外接显示器顶部的应用通知图标和桌面模式标识"},{"autohide","Dock 闲置 3 秒后收起（悬停或点按展开）"},{"control_drag","鼠标从外屏状态栏右侧三分之一下拉，打开 EXB 控制中心"},{"notification_drag","鼠标从外屏状态栏左侧三分之一下拉，打开外屏通知"}}){
+            CheckBox box=new CheckBox(this); box.setText(opt[1]); box.setChecked(dock.getBoolean(opt[0],"control_drag".equals(opt[0])||"hide_external_icons".equals(opt[0])));
             box.setOnCheckedChangeListener((v,checked)->dock.edit().putBoolean(opt[0],checked).apply()); column.addView(box);
         }
         status = label(column,"",16); screens = new LinearLayout(this); screens.setOrientation(LinearLayout.VERTICAL); column.addView(screens);

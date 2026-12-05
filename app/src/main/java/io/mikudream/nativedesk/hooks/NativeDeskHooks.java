@@ -30,6 +30,7 @@ public final class NativeDeskHooks implements IXposedHookLoadPackage {
             safe("desktop settings guard", () -> guardReset(android.provider.Settings.Global.class, false));
         }
         if (ui) {
+            safe("external status icons", () -> ExternalStatusIcons.install(lp));
             safe("external notification gesture", () -> ExternalShadeGesture.install(lp));
             safe("Computer button", () -> ComputerChoice.installDialog(lp));
             safe("Computer choice", () -> ComputerChoice.installChoice(lp));

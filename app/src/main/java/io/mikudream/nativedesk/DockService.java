@@ -48,7 +48,7 @@ public final class DockService extends Service implements DisplayManager.Display
     private DockStatusTray tray;
     private boolean trayPressed;
     private final Runnable dismissControl = () -> { if(panelType==Panel.CONTROL && !trayPressed) closePanel(); };
-    private boolean notificationGesture, controlGesture;
+    private boolean notificationGesture, controlGesture, iconMask;
     private static final String OPEN_CONTROL="io.mikudream.nativedesk.OPEN_EXTERNAL_CONTROL", OPEN_NOTIFICATIONS="io.mikudream.nativedesk.OPEN_EXTERNAL_NOTIFICATIONS";
     private final android.content.BroadcastReceiver fromSystemUi=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context c, Intent i){
@@ -62,10 +62,11 @@ public final class DockService extends Service implements DisplayManager.Display
         SharedPreferences prefs=getSharedPreferences(STORE,MODE_PRIVATE);
         boolean left=enabled && prefs.getBoolean("notification_drag",false) && getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(new ComponentName(this, ExternalNotifications.class));
         boolean right=enabled && prefs.getBoolean("control_drag",true);
-        if(!left && !right && !notificationGesture && !controlGesture)return;
-        notificationGesture=left; controlGesture=right;
+        boolean hide=enabled && prefs.getBoolean("hide_external_icons",true);
+        if(!left && !right && !hide && !notificationGesture && !controlGesture && !iconMask)return;
+        notificationGesture=left; controlGesture=right; iconMask=hide;
         sendBroadcast(new Intent("io.mikudream.nativedesk.GESTURE_SESSION").setPackage("com.android.systemui").putExtra("displayId",id)
-                .putExtra("enabled",left || right).putExtra("notificationsEnabled",left).putExtra("controlEnabled",right));
+                .putExtra("enabled",left || right).putExtra("notificationsEnabled",left).putExtra("controlEnabled",right).putExtra("hideExternalIcons",hide));
     }
     private TextView dockGrip;
     private boolean pointerInside;
@@ -324,7 +325,7 @@ public final class DockService extends Service implements DisplayManager.Display
     @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
     @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }
     @Override public void onDisplayAdded(int added) {}
-    @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(RECENT.equals(key)||"notification_drag".equals(key)||"control_drag".equals(key))checkOwnership(); } }
+    @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(RECENT.equals(key)||"notification_drag".equals(key)||"control_drag".equals(key)||"hide_external_icons".equals(key))checkOwnership(); } }
     @Override public IBinder onBind(Intent i) {return null;}
     @Override public void onDestroy() {claimGesture(false);unregisterReceiver(fromSystemUi);++generation; id=-1; pending=false; main.removeCallbacksAndMessages(null); detach(); dm.unregisterDisplayListener(this); getSharedPreferences(STORE,MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this); stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy();}
 }
