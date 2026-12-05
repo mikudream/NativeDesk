@@ -122,7 +122,13 @@ public final class DockService extends Service implements DisplayManager.Display
             if (request!=generation || id!=d.getDisplayId()) return;
             pending=false;
             if (!Boolean.TRUE.equals(ok)) { stopDock(); return; }
-            if (refresh()) { statusBarSession(dockPreferences(this).getBoolean(HIDE_STATUS_BAR,true)); main.removeCallbacks(audit); main.postDelayed(audit,3000); }
+            if (refresh()) {
+                statusBarSession(dockPreferences(this).getBoolean(HIDE_STATUS_BAR,true));
+                // A heartbeat can only maintain a user-requested physical panel override.
+                // Stopping the Dock never creates an override or wakes/unlocks a device.
+                HandsetPanelControl.renew(this,id);
+                main.removeCallbacks(audit); main.postDelayed(audit,3000);
+            }
         });
     }
     private Display target() { return id>0 ? dm.getDisplay(id) : null; }

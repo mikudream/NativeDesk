@@ -1,0 +1,229 @@
+package io.mikudream.nativedesk;
+
+import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.hardware.display.DisplayManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Display;
+import android.widget.TextView;
+import android.widget.Toast;
+
+/** App-side client. Only an explicit click may request off or release the broker-owned request. */
+public final class HandsetPanelControl {
+    private static final String ACTION = "io.mikudream.nativedesk.HANDSET_PANEL_POWER";
+    private final Activity activity;
+    private final TextView button;
+    private final TextView detail;
+    private final int preferredDisplay;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private boolean active, busy;
+    private int generation;
+    private State state;
+    private final Runnable poll = this::refresh;
+    private final Runnable timeout = () -> fail("控制服务响应超时，请重试", false);
+
+    private static final class State {
+        int displayId, panelState;
+        boolean owned;
+        boolean sameAction(State other) {
+            return other != null && displayId == other.displayId && owned == other.owned
+                    && panelState == other.panelState;
+        }
+    }
+
+    public HandsetPanelControl(Activity activity, TextView button, TextView detail, int displayId) {
+        this.activity = activity;
+        this.button = button;
+        this.detail = detail;
+        preferredDisplay = displayId;
+        button.setText("息屏/点亮手机屏幕");
+        button.setOnClickListener(v -> click());
+    }
+
+    public void start() {
+        if (active) return;
+        active = true;
+        refresh();
+    }
+
+    public void stop() {
+        active = false;
+        busy = false;
+        ++generation;
+        main.removeCallbacksAndMessages(null);
+        state = null;
+    }
+
+    private void render() {
+        button.setEnabled(!busy);
+        if (state == null) {
+            button.setText("息屏/点亮手机屏幕");
+            return;
+        }
+        button.setText(state.owned ? "点亮手机屏幕" : state.panelState == Display.STATE_ON
+                ? "息屏手机屏幕" : "手机已由系统息屏");
+        String actual = state.panelState == Display.STATE_ON ? "手机屏幕已点亮"
+                : state.panelState == Display.STATE_OFF ? "手机屏幕已息屏" : "手机屏幕处于低功耗状态";
+        detail.setText(actual + (state.owned ? " · 息屏请求已接收" : " · 系统正常控制"));
+    }
+
+    private void refresh() {
+        if (!active || busy) return;
+        begin();
+        confirmDisplay(generation, id -> request("QUERY", id, generation, result -> {
+            state = result;
+            finish();
+        }));
+    }
+
+    private void click() {
+        if (!active || busy) return;
+        State shown = state;
+        if (shown == null) { refresh(); return; }
+        begin();
+        final int ticket = generation;
+        confirmDisplay(ticket, id -> request("QUERY", id, ticket, actual -> {
+            state = actual;
+            if (!actual.sameAction(shown)) {
+                finish();
+                toast("手机屏幕状态已变化，请确认后再次点按");
+                return;
+            }
+            if (!actual.owned && actual.panelState != Display.STATE_ON) {
+                finish();
+                toast("手机已由系统息屏，请通过手机正常点亮并解锁。系统自动锁定仍然生效。");
+                return;
+            }
+            String operation = actual.owned ? "RESET" : "SET";
+            request(operation, id, ticket, changed -> {
+                // The result includes the actual panel state, never a predicted preference.
+                state = changed;
+                finish();
+                if ("RESET".equals(operation) && changed.panelState != Display.STATE_ON)
+                    toast("已解除息屏控制，尚未确认手机屏幕点亮。系统锁定时请通过手机正常解锁。");
+            });
+        }));
+    }
+
+    private void begin() {
+        busy = true;
+        ++generation;
+        main.removeCallbacks(poll);
+        main.removeCallbacks(timeout);
+        main.postDelayed(timeout, 7500);
+        render();
+    }
+
+    private boolean current(int ticket) {
+        return active && busy && generation == ticket && !activity.isFinishing() && !activity.isDestroyed();
+    }
+
+    private void finish() {
+        busy = false;
+        main.removeCallbacks(timeout);
+        render();
+        if (active) main.postDelayed(poll, 3000);
+    }
+
+    private void fail(String message, boolean notify) {
+        if (!active || !busy) return;
+        ++generation;
+        state = null;
+        detail.setText(message);
+        finish();
+        if (notify) toast(message);
+    }
+
+    private void toast(String text) {
+        Toast.makeText(activity, text, Toast.LENGTH_LONG).show();
+    }
+
+    private void confirmDisplay(int ticket, java.util.function.IntConsumer done) {
+        DisplayManager dm = activity.getSystemService(DisplayManager.class);
+        if (dm == null) { fail("无法读取物理扩展屏状态", true); return; }
+        Display[] candidates = preferredDisplay > 0 ? new Display[]{dm.getDisplay(preferredDisplay)}
+                : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        confirmCandidate(candidates, 0, ticket, done);
+    }
+
+    private void confirmCandidate(Display[] candidates, int index, int ticket, java.util.function.IntConsumer done) {
+        if (!current(ticket)) return;
+        if (index >= candidates.length) { fail("请先连接物理显示器并进入电脑扩展模式", false); return; }
+        Display display = candidates[index];
+        NativeOutput.confirm(activity, display, ok -> {
+            if (!current(ticket)) return;
+            if (Boolean.TRUE.equals(ok)) done.accept(display.getDisplayId());
+            else confirmCandidate(candidates, index + 1, ticket, done);
+        });
+    }
+
+    private void request(String operation, int id, int ticket, java.util.function.Consumer<State> done) {
+        if (!current(ticket)) return;
+        try {
+            activity.sendOrderedBroadcast(intent(operation, id), null, identityOptions(), new BroadcastReceiver() {
+                @Override public void onReceive(Context context, Intent ignored) {
+                    if (!current(ticket)) return;
+                    Bundle result = getResultExtras(false);
+                    if (getResultCode() != Activity.RESULT_OK || result == null
+                            || !result.getBoolean("success", false)
+                            || result.getInt("displayId", -1) != id
+                            || result.getInt("targetDisplayId", -1) != Display.DEFAULT_DISPLAY
+                            || !result.containsKey("owned") || !result.containsKey("panelState")) {
+                        String error = result == null ? null : result.getString("error");
+                        fail(errorMessage(error), !"QUERY".equals(operation));
+                        return;
+                    }
+                    State value = new State();
+                    value.displayId = id;
+                    value.owned = result.getBoolean("owned");
+                    value.panelState = result.getInt("panelState", Display.STATE_UNKNOWN);
+                    if (value.panelState == Display.STATE_UNKNOWN) {
+                        fail("无法确认手机屏幕实际状态，请重试", !"QUERY".equals(operation));
+                        return;
+                    }
+                    done.accept(value);
+                }
+            }, main, Activity.RESULT_CANCELED, null, null);
+        } catch (RuntimeException denied) { fail("系统拒绝手机屏幕控制请求", true); }
+    }
+
+    private static String errorMessage(String error) {
+        if (error == null || error.isEmpty()) return "手机屏幕控制不可用，请确认模块已生效";
+        switch (error) {
+        case "OPEN_DESKTOP": return "请先在外接屏打开桌面并允许 Dock 悬浮窗，再重试";
+        case "NO_UNLOCKED_DESKTOP": return "请正常解锁手机，再确认外接桌面仍在运行";
+        case "NO_PHYSICAL_DESKTOP": return "未确认物理扩展屏，请检查连接及电脑模式";
+        case "OTHER_SESSION": return "此息屏请求属于其他扩展屏会话";
+        case "PHONE_NOT_ON": return "手机未处于点亮状态，请正常点亮并解锁后重试";
+        case "RESET_FAILED": return "未能确认解除息屏控制，请重试";
+        case "OFF_FAILED": return "未能确认手机息屏，请重试";
+        default: return "手机屏幕控制失败 · " + error;
+        }
+    }
+
+    private static Bundle identityOptions() {
+        return android.app.BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle();
+    }
+
+    private static Intent intent(String operation, int displayId) {
+        return new Intent(ACTION).setPackage("android").addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                .putExtra("operation", operation).putExtra("displayId", displayId)
+                .putExtra("targetDisplayId", Display.DEFAULT_DISPLAY)
+                .putExtra("issued", android.os.SystemClock.elapsedRealtime());
+    }
+
+    /** DockService calls only while it owns a freshly confirmed physical extended session.
+     * RENEW only refreshes session presence and never requests panel power. */
+    public static void renew(Context context, int displayId) {
+        if (displayId <= Display.DEFAULT_DISPLAY) return;
+        try {
+            context.sendOrderedBroadcast(intent("RENEW", displayId), null, identityOptions(), new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) { /* Broker alone owns lease state. */ }
+            }, new Handler(Looper.getMainLooper()), Activity.RESULT_CANCELED, null, null);
+        } catch (RuntimeException unavailable) { /* Lease expires and the broker releases its token. */ }
+    }
+}

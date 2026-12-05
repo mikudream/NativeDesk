@@ -17,6 +17,7 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
     private TextView status;
     private LinearLayout screens;
     private int generation;
+    private HandsetPanelControl panel;
     private final Handler main = new Handler(Looper.getMainLooper());
     private int dp(int v) { return Math.round(getResources().getDisplayMetrics().density * v); }
     private TextView label(LinearLayout layout, String s, int size) {
@@ -38,6 +39,10 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
             CheckBox box=new CheckBox(this); box.setText(opt[1]); box.setChecked(dock.getBoolean(opt[0],DockService.HIDE_STATUS_BAR.equals(opt[0])));
             box.setOnCheckedChangeListener((v,checked)->dock.edit().putBoolean(opt[0],checked).apply()); column.addView(box);
         }
+        Button panelButton = new Button(this); column.addView(panelButton);
+        TextView panelStatus = label(column,"正在确认手机屏幕状态",14);
+        panel = new HandsetPanelControl(this,panelButton,panelStatus,-1);
+        label(column,"控制手机内屏时，外接桌面继续运行。系统的自动锁屏时间仍然生效，点亮后已锁定时请在手机上正常解锁。",14);
         status = label(column,"",16); screens = new LinearLayout(this); screens.setOrientation(LinearLayout.VERTICAL); column.addView(screens);
         action(column,"刷新显示状态",this::refresh);
     }
@@ -78,7 +83,7 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
             }
         },main,RESULT_CANCELED,null,null); } catch(RuntimeException unavailable){ done.accept(-1,null); }
     }
-    @Override public void onResume(){ super.onResume(); dm.registerDisplayListener(this,main); refresh(); }
-    @Override public void onPause(){ dm.unregisterDisplayListener(this); super.onPause(); }
+    @Override public void onResume(){ super.onResume(); dm.registerDisplayListener(this,main); refresh(); if(panel!=null)panel.start(); }
+    @Override public void onPause(){ if(panel!=null)panel.stop(); dm.unregisterDisplayListener(this); super.onPause(); }
     public void onDisplayAdded(int id){refresh();} public void onDisplayChanged(int id){refresh();} public void onDisplayRemoved(int id){refresh();}
 }
