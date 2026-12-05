@@ -25,13 +25,24 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 /** SystemUI main-thread state only. No shared preferences, input injection or base View hook. */
 final class ExternalShadeGesture {
     private static final String APP = "io.mikudream.nativedesk", UI = "com.android.systemui";
-    private static final String SESSION = APP + ".GESTURE_SESSION", OPEN = APP + ".OPEN_EXTERNAL_NOTIFICATIONS";
+    private static final String SESSION = APP + ".GESTURE_SESSION";
+    private enum Target {
+        NOTIFICATIONS(APP + ".OPEN_EXTERNAL_NOTIFICATIONS"), CONTROL(APP + ".OPEN_EXTERNAL_CONTROL");
+        final String action;
+        Target(String action) { this.action = action; }
+    }
     private static final ComponentName LISTENER = new ComponentName(APP, APP + ".ExternalNotifications");
     private static final long LEASE_MS = 8000;
     private static final class Claim {
         final int user, display;
+        final boolean notifications, control;
         long expires;
-        Claim(int user, int display) { this.user = user; this.display = display; }
+        Context userContext; // Main thread only; keep the user-scoped context for this lease.
+        Claim(int user, int display, boolean notifications, boolean control) {
+            this.user = user; this.display = display;
+            this.notifications = notifications; this.control = control;
+        }
+        boolean allows(Target target) { return target == Target.CONTROL ? control : notifications; }
     }
     private static final class Pull {
         final Claim owner;
@@ -39,8 +50,9 @@ final class ExternalShadeGesture {
         final long down;
         final float start, distance;
         boolean decided;
-        Pull(Claim owner, MotionEvent event, float distance) {
-            this.owner = owner; device = event.getDeviceId(); down = event.getDownTime();
+        final Target target;
+        Pull(Claim owner, Target target, MotionEvent event, float distance) {
+            this.owner = owner; this.target = target; device = event.getDeviceId(); down = event.getDownTime();
             start = event.getRawY(); this.distance = distance;
         }
     }
@@ -83,13 +95,18 @@ final class ExternalShadeGesture {
                     int id = i.getIntExtra("displayId", -1);
                     int sender = (Integer)XposedHelpers.callMethod(this, "getSendingUserId");
                     if (id <= 0 || sender < 0 || sender != currentUser()) return;
-                    if (!i.getBooleanExtra("enabled", false)) {
+                    // Only a legacy heartbeat with neither capability extra implies left-only.
+                    boolean legacy = !i.hasExtra("notificationsEnabled") && !i.hasExtra("controlEnabled");
+                    boolean notifications = i.getBooleanExtra("notificationsEnabled", legacy);
+                    boolean control = i.getBooleanExtra("controlEnabled", false);
+                    if (!i.getBooleanExtra("enabled", false) || (!notifications && !control)) {
                         if (claim != null && claim.user == sender && claim.display == id) claim = null;
                         return;
                     }
                     long now = SystemClock.elapsedRealtime();
-                    if (claim == null || claim.user != sender || claim.display != id || claim.expires <= now)
-                        claim = new Claim(sender, id);
+                    if (claim == null || claim.user != sender || claim.display != id || claim.expires <= now
+                            || claim.notifications != notifications || claim.control != control)
+                        claim = new Claim(sender, id, notifications, control);
                     claim.expires = now + LEASE_MS;
                 } catch (Throwable denied) { claim = null; }
             }
@@ -100,9 +117,9 @@ final class ExternalShadeGesture {
         ui = context;
     }
 
-    // Called only at DOWN and once at threshold, not on every MOVE. Hidden APIs fail closed.
-    private UserHandle authorize(Claim owner, Display d, MotionEvent e) {
-        if (ui == null || owner == null || owner != claim || owner.expires <= SystemClock.elapsedRealtime()
+    // Authorize DOWN and recheck at the action threshold; a stale lease cannot open a panel.
+    private Context authorize(Claim owner, Target target, Display d, MotionEvent e) {
+        if (ui == null || owner == null || owner != claim || !owner.allows(target) || owner.expires <= SystemClock.elapsedRealtime()
                 || d == null || owner.display <= 0 || d.getDisplayId() != owner.display || !d.isValid()
                 || d.getState() != Display.STATE_ON
                 || (d.getFlags() & (Display.FLAG_PRIVATE | Display.FLAG_PRESENTATION)) != Display.FLAG_PRESENTATION)
@@ -110,15 +127,19 @@ final class ExternalShadeGesture {
         if (!Integer.valueOf(owner.display).equals(XposedHelpers.callMethod(e, "getDisplayId"))
                 || !Integer.valueOf(2).equals(XposedHelpers.callMethod(d, "getType")) // TYPE_EXTERNAL
                 || owner.user != currentUser()) return null;
-        UserHandle user = (UserHandle)XposedHelpers.callStaticMethod(UserHandle.class, "of", owner.user);
-        Context uc = (Context)XposedHelpers.callMethod(ui, "createContextAsUser", user, 0);
+        Context uc = owner.userContext;
+        if (uc == null) {
+            UserHandle user = (UserHandle)XposedHelpers.callStaticMethod(UserHandle.class, "of", owner.user);
+            owner.userContext = uc = (Context)XposedHelpers.callMethod(ui, "createContextAsUser", user, 0);
+        }
         KeyguardManager kg = uc.getSystemService(KeyguardManager.class);
         PowerManager pm = uc.getSystemService(PowerManager.class);
         if (kg == null || pm == null || kg.isDeviceLocked() || kg.isKeyguardLocked() || !pm.isInteractive()
                 || Settings.Secure.getInt(uc.getContentResolver(), "mirror_built_in_display", -1) != 0) return null;
+        if (target == Target.CONTROL) return uc;
         String enabled = Settings.Secure.getString(uc.getContentResolver(), "enabled_notification_listeners");
         if (enabled != null) for (String component : enabled.split(":"))
-            if (LISTENER.equals(ComponentName.unflattenFromString(component))) return user;
+            if (LISTENER.equals(ComponentName.unflattenFromString(component))) return uc;
         return null;
     }
 
@@ -133,13 +154,22 @@ final class ExternalShadeGesture {
                 Display d = view.getDisplay();
                 if (d == null || d.getDisplayId() <= 0 || d.getDisplayId() != claim.display) return false;
                 Point size = new Point(); d.getRealSize(size);
-                if (!(e.getRawX() >= 0 && e.getRawX() < size.x / 3f) || authorize(claim, d, e) == null) return false;
-                pulls.put(view, new Pull(claim, e, 20f * view.getResources().getDisplayMetrics().density));
+                float x = e.getRawX();
+                if (!(x >= 0 && x < size.x)) return false;
+                Target target;
+                if (x < size.x / 3f) target = Target.NOTIFICATIONS;
+                else if (x >= 2f * size.x / 3f) target = Target.CONTROL;
+                else return false;
+                if (authorize(claim, target, d, e) == null) return false;
+                pulls.put(view, new Pull(claim, target, e, 20f * view.getResources().getDisplayMetrics().density));
                 return true;
             } catch (Throwable unavailable) { return false; }
         }
         Pull pull = pulls.get(view);
         if (pull == null || e.getDownTime() != pull.down || e.getDeviceId() != pull.device) return false;
+        // DOWN was reserved. Never hand an orphan MOVE/UP to the system shade if the lease
+        // ends; just suppress the action. Do not call privileged services at pointer sample rate.
+        if (pull.owner != claim || pull.owner.expires <= SystemClock.elapsedRealtime()) pull.decided = true;
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pulls.remove(view);
         if (action == MotionEvent.ACTION_CANCEL) return true;
         if (e.getPointerCount() != 1 || !e.isFromSource(InputDevice.SOURCE_MOUSE)
@@ -149,13 +179,9 @@ final class ExternalShadeGesture {
                 && e.getRawY() - pull.start >= pull.distance) {
             pull.decided = true;
             try {
-                UserHandle user = authorize(pull.owner, view.getDisplay(), e);
-                if (user != null) {
-                    // Use the already-validated foreground user's context; NativeDesk itself
-                    // never requests cross-user privileges. This branch runs only inside SystemUI.
-                    Context targetUser = (Context) XposedHelpers.callMethod(ui,"createContextAsUser",user,0);
-                    targetUser.sendBroadcast(new Intent(OPEN).setPackage(APP).putExtra("displayId",pull.owner.display));
-                }
+                // NativeDesk never requests cross-user privileges; delivery runs in SystemUI.
+                Context targetUser = authorize(pull.owner,pull.target,view.getDisplay(),e);
+                if (targetUser != null) targetUser.sendBroadcast(new Intent(pull.target.action).setPackage(APP).putExtra("displayId",pull.owner.display));
             } catch (Throwable unavailable) { /* Already consumed DOWN. Never feed an orphaned UP to SystemUI. */ }
         }
         return true;

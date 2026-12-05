@@ -48,20 +48,24 @@ public final class DockService extends Service implements DisplayManager.Display
     private DockStatusTray tray;
     private boolean trayPressed;
     private final Runnable dismissControl = () -> { if(panelType==Panel.CONTROL && !trayPressed) closePanel(); };
-    private boolean gestureActive;
+    private boolean notificationGesture, controlGesture;
+    private static final String OPEN_CONTROL="io.mikudream.nativedesk.OPEN_EXTERNAL_CONTROL", OPEN_NOTIFICATIONS="io.mikudream.nativedesk.OPEN_EXTERNAL_NOTIFICATIONS";
     private final android.content.BroadcastReceiver fromSystemUi=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context c, Intent i){
-            if(i!=null && "io.mikudream.nativedesk.OPEN_EXTERNAL_NOTIFICATIONS".equals(i.getAction()) && gestureActive && i.getIntExtra("displayId",-1)==id && strip!=null)
-                openPanel(strip.getContext(),Panel.NOTIFICATIONS);
+            if(i==null || i.getIntExtra("displayId",-1)!=id || strip==null)return;
+            if(OPEN_CONTROL.equals(i.getAction()) && controlGesture) openPanel(strip.getContext(),Panel.CONTROL,true);
+            if(OPEN_NOTIFICATIONS.equals(i.getAction()) && notificationGesture) openPanel(strip.getContext(),Panel.NOTIFICATIONS);
         }
     };
     private void claimGesture(boolean enabled){
         if(id<=0)return;
-        if(enabled){ enabled=getSharedPreferences(STORE,MODE_PRIVATE).getBoolean("notification_drag",false)
-            && getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(new ComponentName(this, ExternalNotifications.class)); }
-        if(!enabled && !gestureActive)return;
-        gestureActive=enabled;
-        sendBroadcast(new Intent("io.mikudream.nativedesk.GESTURE_SESSION").setPackage("com.android.systemui").putExtra("displayId",id).putExtra("enabled",enabled));
+        SharedPreferences prefs=getSharedPreferences(STORE,MODE_PRIVATE);
+        boolean left=enabled && prefs.getBoolean("notification_drag",false) && getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(new ComponentName(this, ExternalNotifications.class));
+        boolean right=enabled && prefs.getBoolean("control_drag",true);
+        if(!left && !right && !notificationGesture && !controlGesture)return;
+        notificationGesture=left; controlGesture=right;
+        sendBroadcast(new Intent("io.mikudream.nativedesk.GESTURE_SESSION").setPackage("com.android.systemui").putExtra("displayId",id)
+                .putExtra("enabled",left || right).putExtra("notificationsEnabled",left).putExtra("controlEnabled",right));
     }
     private TextView dockGrip;
     private boolean pointerInside;
@@ -89,7 +93,8 @@ public final class DockService extends Service implements DisplayManager.Display
     }
     @Override public void onCreate() {
         super.onCreate(); dm=getSystemService(DisplayManager.class);
-        registerReceiver(fromSystemUi,new android.content.IntentFilter("io.mikudream.nativedesk.OPEN_EXTERNAL_NOTIFICATIONS"),"android.permission.STATUS_BAR_SERVICE",main,Context.RECEIVER_EXPORTED);
+        android.content.IntentFilter panelActions=new android.content.IntentFilter(OPEN_NOTIFICATIONS); panelActions.addAction(OPEN_CONTROL);
+        registerReceiver(fromSystemUi,panelActions,"android.permission.STATUS_BAR_SERVICE",main,Context.RECEIVER_EXPORTED);
         dm.registerDisplayListener(this, main);
         getSharedPreferences(STORE, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(this);
         NotificationManager nm=getSystemService(NotificationManager.class);
@@ -273,7 +278,8 @@ public final class DockService extends Service implements DisplayManager.Display
 
     private static int dp(Context ctx,int n){return Math.round(ctx.getResources().getDisplayMetrics().density*n);}
     enum Panel { CONTROL("控制中心"),APPS("应用"),TASKS("任务"),TOOLS("工具"),NOTIFICATIONS("通知"),MEDIA("声音与媒体"); final String label; Panel(String label){this.label=label;} }
-    private void openPanel(Context ctx, Panel type){
+    private void openPanel(Context ctx, Panel type){ openPanel(ctx,type,false); }
+    private void openPanel(Context ctx, Panel type, boolean fromTop){
         boolean notifications=type==Panel.NOTIFICATIONS, apps=type==Panel.APPS, acceptsKeyboard=apps || type==Panel.TOOLS;
         Display display=target(); if(wm==null || strip==null || !DesktopActivity.valid(this,display))return;
         closePanel(); compact(false); main.removeCallbacks(collapse);
@@ -300,6 +306,7 @@ public final class DockService extends Service implements DisplayManager.Display
                 lp.gravity=Gravity.BOTTOM|Gravity.LEFT;
                 lp.x=Math.max(0,Math.min(bounds.width()-lp.width,pos[0]+tray.getWidth()-bounds.left-lp.width));
                 lp.y=Math.max(dp(ctx,8),bounds.bottom-pos[1]+dp(ctx,8));
+                if(fromTop){ lp.gravity=Gravity.TOP|Gravity.RIGHT; lp.x=dp(ctx,8); lp.y=dp(ctx,32); }
                 lp.height=Math.min(lp.height,Math.max(1,bounds.height()-lp.y));
                 lp.flags|=WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
                 panel.setOnTouchListener((v,e)->{
@@ -317,7 +324,7 @@ public final class DockService extends Service implements DisplayManager.Display
     @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
     @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }
     @Override public void onDisplayAdded(int added) {}
-    @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(RECENT.equals(key)||"notification_drag".equals(key))checkOwnership(); } }
+    @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(RECENT.equals(key)||"notification_drag".equals(key)||"control_drag".equals(key))checkOwnership(); } }
     @Override public IBinder onBind(Intent i) {return null;}
     @Override public void onDestroy() {claimGesture(false);unregisterReceiver(fromSystemUi);++generation; id=-1; pending=false; main.removeCallbacksAndMessages(null); detach(); dm.unregisterDisplayListener(this); getSharedPreferences(STORE,MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this); stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy();}
 }
