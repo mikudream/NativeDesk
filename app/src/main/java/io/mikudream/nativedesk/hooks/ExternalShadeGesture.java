@@ -27,7 +27,7 @@ final class ExternalShadeGesture {
     private static final String APP = "io.mikudream.nativedesk", UI = "com.android.systemui";
     private static final String SESSION = APP + ".GESTURE_SESSION";
     private enum Target {
-        NOTIFICATIONS(APP + ".OPEN_EXTERNAL_NOTIFICATIONS"), CONTROL(APP + ".OPEN_EXTERNAL_CONTROL");
+        BLOCK(null), NOTIFICATIONS(APP + ".OPEN_EXTERNAL_NOTIFICATIONS"), CONTROL(APP + ".OPEN_EXTERNAL_CONTROL");
         final String action;
         Target(String action) { this.action = action; }
     }
@@ -35,14 +35,17 @@ final class ExternalShadeGesture {
     private static final long LEASE_MS = 8000;
     private static final class Claim {
         final int user, display;
-        final boolean notifications, control;
+        final boolean notifications, control, blockPullDown;
         long expires;
         Context userContext; // Main thread only; keep the user-scoped context for this lease.
-        Claim(int user, int display, boolean notifications, boolean control) {
+        Claim(int user, int display, boolean notifications, boolean control, boolean blockPullDown) {
             this.user = user; this.display = display;
-            this.notifications = notifications; this.control = control;
+            this.notifications = notifications; this.control = control; this.blockPullDown = blockPullDown;
         }
-        boolean allows(Target target) { return target == Target.CONTROL ? control : notifications; }
+        boolean allows(Target target) {
+            if (blockPullDown || target == Target.BLOCK) return blockPullDown && target == Target.BLOCK;
+            return target == Target.CONTROL ? control : notifications;
+        }
     }
     private static final class Pull {
         final Claim owner;
@@ -95,18 +98,19 @@ final class ExternalShadeGesture {
                     int id = i.getIntExtra("displayId", -1);
                     int sender = (Integer)XposedHelpers.callMethod(this, "getSendingUserId");
                     if (id <= 0 || sender < 0 || sender != currentUser()) return;
-                    // Only a legacy heartbeat with neither capability extra implies left-only.
-                    boolean legacy = !i.hasExtra("notificationsEnabled") && !i.hasExtra("controlEnabled");
+                    // Only a legacy heartbeat with no capability extras implies left-only.
+                    boolean legacy = !i.hasExtra("notificationsEnabled") && !i.hasExtra("controlEnabled") && !i.hasExtra("blockPullDown");
+                    boolean block = i.getBooleanExtra("blockPullDown", false);
                     boolean notifications = i.getBooleanExtra("notificationsEnabled", legacy);
                     boolean control = i.getBooleanExtra("controlEnabled", false);
-                    if (!i.getBooleanExtra("enabled", false) || (!notifications && !control)) {
+                    if (!i.getBooleanExtra("enabled", false) || (!notifications && !control && !block)) {
                         if (claim != null && claim.user == sender && claim.display == id) claim = null;
                         return;
                     }
                     long now = SystemClock.elapsedRealtime();
                     if (claim == null || claim.user != sender || claim.display != id || claim.expires <= now
-                            || claim.notifications != notifications || claim.control != control)
-                        claim = new Claim(sender, id, notifications, control);
+                            || claim.notifications != notifications || claim.control != control || claim.blockPullDown != block)
+                        claim = new Claim(sender, id, notifications, control, block);
                     claim.expires = now + LEASE_MS;
                 } catch (Throwable denied) { claim = null; }
             }
@@ -136,7 +140,7 @@ final class ExternalShadeGesture {
         PowerManager pm = uc.getSystemService(PowerManager.class);
         if (kg == null || pm == null || kg.isDeviceLocked() || kg.isKeyguardLocked() || !pm.isInteractive()
                 || Settings.Secure.getInt(uc.getContentResolver(), "mirror_built_in_display", -1) != 0) return null;
-        if (target == Target.CONTROL) return uc;
+        if (target != Target.NOTIFICATIONS) return uc;
         String enabled = Settings.Secure.getString(uc.getContentResolver(), "enabled_notification_listeners");
         if (enabled != null) for (String component : enabled.split(":"))
             if (LISTENER.equals(ComponentName.unflattenFromString(component))) return uc;
@@ -148,18 +152,26 @@ final class ExternalShadeGesture {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             pulls.remove(view);
-            if (claim == null || !e.isFromSource(InputDevice.SOURCE_MOUSE) || e.getPointerCount() != 1
-                    || e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE || e.getButtonState() != MotionEvent.BUTTON_PRIMARY) return false;
+            if (claim == null || e.getPointerCount() != 1) return false;
+            int tool = e.getToolType(0);
+            boolean mouse = e.isFromSource(InputDevice.SOURCE_MOUSE) && tool == MotionEvent.TOOL_TYPE_MOUSE
+                    && e.getButtonState() == MotionEvent.BUTTON_PRIMARY;
+            boolean contact = (e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) && tool == MotionEvent.TOOL_TYPE_FINGER)
+                    || ((e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) || e.isFromSource(InputDevice.SOURCE_STYLUS))
+                    && (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER));
+            if (!mouse && !(claim.blockPullDown && contact)) return false;
             try {
                 Display d = view.getDisplay();
                 if (d == null || d.getDisplayId() <= 0 || d.getDisplayId() != claim.display) return false;
-                Point size = new Point(); d.getRealSize(size);
-                float x = e.getRawX();
-                if (!(x >= 0 && x < size.x)) return false;
-                Target target;
-                if (x < size.x / 3f) target = Target.NOTIFICATIONS;
-                else if (x >= 2f * size.x / 3f) target = Target.CONTROL;
-                else return false;
+                Target target = Target.BLOCK;
+                if (!claim.blockPullDown) {
+                    Point size = new Point(); d.getRealSize(size);
+                    float x = e.getRawX();
+                    if (!(x >= 0 && x < size.x)) return false;
+                    if (x < size.x / 3f) target = Target.NOTIFICATIONS;
+                    else if (x >= 2f * size.x / 3f) target = Target.CONTROL;
+                    else return false;
+                }
                 if (authorize(claim, target, d, e) == null) return false;
                 pulls.put(view, new Pull(claim, target, e, 20f * view.getResources().getDisplayMetrics().density));
                 return true;
@@ -167,11 +179,16 @@ final class ExternalShadeGesture {
         }
         Pull pull = pulls.get(view);
         if (pull == null || e.getDownTime() != pull.down || e.getDeviceId() != pull.device) return false;
+        try {
+            Display d = view.getDisplay();
+            if (d == null || d.getDisplayId() != pull.owner.display
+                    || !Integer.valueOf(pull.owner.display).equals(XposedHelpers.callMethod(e, "getDisplayId"))) return false;
+        } catch (Throwable unavailable) { return false; }
         // DOWN was reserved. Never hand an orphan MOVE/UP to the system shade if the lease
         // ends; just suppress the action. Do not call privileged services at pointer sample rate.
         if (pull.owner != claim || pull.owner.expires <= SystemClock.elapsedRealtime()) pull.decided = true;
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) pulls.remove(view);
-        if (action == MotionEvent.ACTION_CANCEL) return true;
+        if (pull.target == Target.BLOCK || action == MotionEvent.ACTION_CANCEL) return true;
         if (e.getPointerCount() != 1 || !e.isFromSource(InputDevice.SOURCE_MOUSE)
                 || e.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE
                 || (action == MotionEvent.ACTION_MOVE && e.getButtonState() != MotionEvent.BUTTON_PRIMARY)) pull.decided = true;

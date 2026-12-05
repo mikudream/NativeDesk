@@ -59,7 +59,7 @@ final class ExternalStatusIcons {
         final Rect empty=new Rect(), scratch=new Rect();
         final String description;
         Bar(View root,int id){this.root=root;this.id=id;
-            for(String n:new String[]{"notification_icon_area","fullscreen_notification_icon_area","notificationIcons","connected_display_chip"})add(areas,n,"id");
+            for(String n:new String[]{"notification_icon_area","fullscreen_notification_icon_area","notificationIcons","connected_display_chip","network_speed_container","network_speed_number","network_speed_unit","fullscreen_network_speed_view"})add(areas,n,"id");
             for(String n:new String[]{"stat_sys_connected_display","miui_stat_sys_connected_display","ic_external_display"})add(icons,n,"drawable");
             int desc=res("connected_display_icon_desc","string");description=desc==0?null:root.getResources().getString(desc);
         }
@@ -69,7 +69,7 @@ final class ExternalStatusIcons {
             if(value){root.getViewTreeObserver().addOnPreDrawListener(this);root.invalidate();}
             else{if(root.getViewTreeObserver().isAlive())root.getViewTreeObserver().removeOnPreDrawListener(this);for(View v:new ArrayList<>(saved.keySet()))restore(v);root.invalidate();}
         }
-        boolean matches(View v){if(areas.contains(v.getId()))return true;
+        boolean matches(View v){if(areas.contains(v.getId()) || "com.android.systemui.statusbar.views.NetworkSpeedView".equals(v.getClass().getName()))return true;
             if(v instanceof android.widget.ImageView){
                 if(description!=null && description.contentEquals(v.getContentDescription()==null?"":v.getContentDescription()))return true;
                 try{if(icons.contains((Integer)XposedHelpers.getIntField(v,"mResource")))return true;
