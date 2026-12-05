@@ -111,18 +111,14 @@ public final class DockService extends Service implements DisplayManager.Display
             dockBg.setCornerRadius(dp(ctx, 22));
             dockBg.setStroke(1, HyperUi.DOCK_STROKE);
             strip.setBackground(dockBg);
-            shortcut(ctx,"桌面",null);
+            shortcut(ctx,"返回桌面",null);
+            addBack(ctx);
             for (String entry:recent.split("\n")) {
                 ComponentName c=ComponentName.unflattenFromString(entry); if(c==null) continue;
                 try { ActivityInfo a=ctx.getPackageManager().getActivityInfo(c,0); if(a.enabled && a.exported) shortcut(ctx,a.loadLabel(ctx.getPackageManager()),c); }
                 catch(PackageManager.NameNotFoundException removed) { /* stale shortcut */ }
             }
-            // Read-only native clock replaces the original flyout's system-management buttons.
-            android.widget.TextClock clock = new android.widget.TextClock(ctx);
-            clock.setFormat12Hour("h:mm a"); clock.setFormat24Hour("HH:mm");
-            clock.setTextColor(Color.WHITE); clock.setTextSize(12f);
-            clock.setPadding(dp(ctx,8),0,dp(ctx,4),0);
-            strip.addView(clock);
+            strip.addView(new DockStatusTray(ctx));
             WindowManager.LayoutParams lp=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
             lp.gravity=Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL; lp.y=dp(ctx,8);
@@ -144,6 +140,24 @@ public final class DockService extends Service implements DisplayManager.Display
             Display d=target(); if (!DesktopActivity.valid(this,d)) { stopDock(); return; }
             boolean opened=component==null ? DesktopActivity.open(ctx,d) : DesktopActivity.launchApp(ctx,d,component);
             if (!opened) android.widget.Toast.makeText(ctx,"无法在外屏启动",android.widget.Toast.LENGTH_SHORT).show();
+        }); strip.addView(b);
+    }
+    private void addBack(Context ctx) {
+        TextView b=makeDockBtn(ctx,"返回",0x22FFFFFF,Color.WHITE);
+        HyperUi.setStartIcon(b, HyperUi.ICON_CHEVRON_LEFT, Color.WHITE, 12.5f, 4f);
+        b.setContentDescription("外屏应用返回上一级"); attachTactilePress(b,0.9f);
+        b.setOnClickListener(v->{
+            Display d=target(); if (!DesktopActivity.valid(this,d)) { stopDock(); return; }
+            Intent i=new Intent("io.mikudream.nativedesk.BACK_EXTERNAL").setPackage("com.android.systemui").putExtra("displayId",d.getDisplayId());
+            b.setEnabled(false);
+            try { sendOrderedBroadcast(i,null,new android.content.BroadcastReceiver(){
+                @Override public void onReceive(Context c, Intent ignored){
+                    b.setEnabled(true);
+                    if (b.isAttachedToWindow() && getResultCode()!=android.app.Activity.RESULT_OK)
+                        android.widget.Toast.makeText(ctx,"外屏未接收返回键，请确认已重启加载新版模块",android.widget.Toast.LENGTH_SHORT).show();
+                }
+            },main,android.app.Activity.RESULT_CANCELED,null,null); }
+            catch(RuntimeException unavailable){ b.setEnabled(true); android.widget.Toast.makeText(ctx,"无法向外屏发送返回键",android.widget.Toast.LENGTH_SHORT).show(); }
         }); strip.addView(b);
     }
     private static void attachTactilePress(View v, float pressedScale) {

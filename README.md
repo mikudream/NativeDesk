@@ -1,6 +1,6 @@
 # NativeDesk · HyperOS 原生扩展桌面（实验版）
 
-**一个 APK：LSPosed 模块 + 外屏桌面 + Dock。** 基于 [ExtBridge 官方 v3.5.6 源代码](https://github.com/duppjuzo/ExtBridge/tree/ee4eca4b793311d1f41e10fb0c38b0ba3155e369) 移植桌面与 Dock，并改编 [HyperDesktopUnlock v1.12.14](https://github.com/the-marox/HyperDesktopUnlock/tree/38cc39452f6b52da358f7b77c2e2a78e58c882fa) 的桌面解锁逻辑。项目和包名均独立：`io.mikudream.nativedesk`。不是另一个 ExtBridge 构建，不依赖它的守护进程，也不包含无头 DeX、虚拟显示器、ADB 激活或输入注入。
+**一个 APK：LSPosed 模块 + 外屏桌面 + Dock。** 基于 [ExtBridge 官方 v3.5.6 源代码](https://github.com/duppjuzo/ExtBridge/tree/ee4eca4b793311d1f41e10fb0c38b0ba3155e369) 移植桌面与 Dock，并改编 [HyperDesktopUnlock v1.12.14](https://github.com/the-marox/HyperDesktopUnlock/tree/38cc39452f6b52da358f7b77c2e2a78e58c882fa) 的桌面解锁逻辑。项目和包名均独立：`io.mikudream.nativedesk`。不是另一个 ExtBridge 构建，不依赖它的守护进程，也不包含无头 DeX、虚拟显示器、ADB 激活或通用输入转发。Dock 的「返回」仅通过 SystemUI 给已确认的物理扩展屏发送固定 BACK 键，不向手机主屏注入。
 
 ## 安装与使用
 
@@ -8,7 +8,7 @@
 2. 安装 [NativeDesk APK](https://github.com/mikudream/NativeDesk/releases)。不要同时启用 HyperDesktopUnlock 的重复 Hook；停止旧 ExtBridge 的投射服务。无需卸载它们。
 3. LSPosed → 启用 NativeDesk → 作用域选 **系统框架（android）**、**系统界面（com.android.systemui）** → 重启。打开 NativeDesk，允许悬浮窗以显示 Dock，可选允许通知。
 4. 接入显示器，系统询问时选 **电脑 / Desktop**，不要选镜像。确认好用后可使用系统的记住选择。桌面默认自动打开；若该 ROM 的自动启动接口不匹配，可在 NativeDesk 首页点击已确认的外屏手动打开。
-5. 扩展桌面支持应用网格、搜索（含拼音首字母）、壁纸；底部 Dock 提供桌面入口、最近启动的应用和时钟。设备主屏保留原系统桌面。只有原生外屏获系统确认时才可打开；无外屏、镜像、无线投屏或录屏不回退到虚拟显示器。
+5. 扩展桌面支持应用网格、搜索（含拼音首字母）、壁纸；底部 Dock 的「返回桌面」打开 NativeDesk 应用网格，「返回」用于当前外屏应用的上一级；最近启动的应用可从 Dock 直接打开。右侧显示手机电量/充电、网络类型、媒体音量以及日期时间。不读取 Wi-Fi 名称或请求定位权限。升级后须重启加载新版 SystemUI Hook 才能使用返回键。设备主屏保留原系统桌面。只有原生外屏获系统确认时才可打开；无外屏、镜像、无线投屏或录屏不回退到虚拟显示器。
 
 ## 与 ExtBridge 的关系
 
