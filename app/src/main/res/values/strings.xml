@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">NativeDesk 原生外屏桌面</string>
+    <string name="hook_desc">在兼容的 HyperOS 上恢复系统外屏电脑模式，并在真实外屏提供桌面与 Dock。</string>
+    <string-array name="scope"><item>android</item><item>com.android.systemui</item></string-array>
+</resources>
