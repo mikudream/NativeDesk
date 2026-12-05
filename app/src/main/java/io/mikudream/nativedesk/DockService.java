@@ -46,6 +46,7 @@ public final class DockService extends Service implements DisplayManager.Display
     private View panel;
     private Panel panelType;
     private DockStatusTray tray;
+    private HandsetPanelControl handset;
     private boolean trayPressed;
     private final Runnable dismissControl = () -> { if(panelType==Panel.CONTROL && !trayPressed) closePanel(); };
     static final String HIDE_STATUS_BAR="hide_external_status_bar";
@@ -164,6 +165,10 @@ public final class DockService extends Service implements DisplayManager.Display
             TextView apps=makeDockBtn(ctx,"应用",0x22FFFFFF,Color.WHITE);
             HyperUi.setStartIcon(apps,HyperUi.ICON_SEARCH,Color.WHITE,13,4);
             attachTactilePress(apps,0.9f); apps.setOnClickListener(v->openPanel(ctx,Panel.APPS)); strip.addView(apps);
+            TextView handsetButton=makeDockBtn(ctx,"手机屏幕",0x22FFFFFF,Color.WHITE);
+            attachTactilePress(handsetButton,0.9f);
+            strip.addView(handsetButton);
+            handset=new HandsetPanelControl(ctx,handsetButton,null,id);
             divider(ctx);
             // Scroll long task lists independently so the tray remains reachable.
             android.widget.HorizontalScrollView taskViewport=new android.widget.HorizontalScrollView(ctx){
@@ -199,6 +204,7 @@ public final class DockService extends Service implements DisplayManager.Display
             // Keep every control reachable even on narrow external screens with many tasks.
             dockWindow=new android.widget.HorizontalScrollView(ctx); dockWindow.setHorizontalScrollBarEnabled(false);
             dockWindow.addView(strip); wm.addView(dockWindow,lp); mountedKey=key;
+            handset.start();
             return true;
         } catch (RuntimeException rejectedOrRemoved) { stopDock(); return false; }
     }
@@ -317,7 +323,7 @@ public final class DockService extends Service implements DisplayManager.Display
         } catch(RuntimeException unavailable){closePanel();}
     }
     private void closePanel(){main.removeCallbacks(dismissControl); panelType=null; if(tray!=null)tray.setBackgroundTintList(null); View old=panel; panel=null; if(old!=null && wm!=null)try{wm.removeViewImmediate(old);}catch(RuntimeException ignored){} scheduleCollapse();}
-    private void detach() { statusBarSession(false); closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mountedKey=null; }
+    private void detach() { if(handset!=null){handset.stop(); handset=null;} statusBarSession(false); closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mountedKey=null; }
     private void stopDock() { ++generation; pending=false; main.removeCallbacks(audit); detach(); id=-1; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
     @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
     @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }

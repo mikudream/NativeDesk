@@ -15,7 +15,14 @@ import android.widget.Toast;
 /** App-side client. Only an explicit click may request off or release the broker-owned request. */
 public final class HandsetPanelControl {
     private static final String ACTION = "io.mikudream.nativedesk.HANDSET_PANEL_POWER";
-    private final Activity activity;
+    private final Context context;
+    private final boolean compact;
+    private DisplayManager displays;
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) { invalidateState(id); }
+        @Override public void onDisplayChanged(int id) { invalidateState(id); }
+        @Override public void onDisplayRemoved(int id) { invalidateState(id); }
+    };
     private final TextView button;
     private final TextView detail;
     private final int preferredDisplay;
@@ -23,8 +30,9 @@ public final class HandsetPanelControl {
     private boolean active, busy;
     private int generation;
     private State state;
-    private final Runnable poll = this::refresh;
-    private final Runnable timeout = () -> fail("控制服务响应超时，请重试", false);
+    private String status = "手机屏幕状态未确认";
+    private boolean clicked;
+    private final Runnable timeout = () -> fail("控制服务响应超时，请重试", clicked);
 
     private static final class State {
         int displayId, panelState;
@@ -36,18 +44,31 @@ public final class HandsetPanelControl {
     }
 
     public HandsetPanelControl(Activity activity, TextView button, TextView detail, int displayId) {
-        this.activity = activity;
+        this((Context) activity, button, detail, displayId);
+    }
+
+    HandsetPanelControl(Context context, TextView button, TextView detail, int displayId) {
+        this.context = context;
+        compact = detail == null;
         this.button = button;
         this.detail = detail;
         preferredDisplay = displayId;
-        button.setText("息屏/点亮手机屏幕");
+        render();
         button.setOnClickListener(v -> click());
+        button.addOnAttachStateChangeListener(new android.view.View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(android.view.View view) { if (active && !compact) refresh(); }
+            @Override public void onViewDetachedFromWindow(android.view.View view) { stop(); }
+        });
     }
 
     public void start() {
         if (active) return;
         active = true;
-        refresh();
+        displays = context.getSystemService(DisplayManager.class);
+        if (displays != null) displays.registerDisplayListener(displayListener, main);
+        render();
+        // The persistent dock queries only on demand. Its existing session audit owns RENEW.
+        if (!compact) refresh();
     }
 
     public void stop() {
@@ -56,25 +77,44 @@ public final class HandsetPanelControl {
         ++generation;
         main.removeCallbacksAndMessages(null);
         state = null;
+        status = "手机屏幕状态未确认";
+        if (displays != null) displays.unregisterDisplayListener(displayListener);
+        displays = null;
+        render();
+    }
+
+    private void invalidateState(int id) {
+        if (!active || (id != Display.DEFAULT_DISPLAY && preferredDisplay > 0 && id != preferredDisplay)) return;
+        // Display callbacks only invalidate the snapshot. They must not trigger broker queries.
+        state = null;
+        status = "手机屏幕状态已变化，点按确认";
+        if (!busy) render();
     }
 
     private void render() {
-        button.setEnabled(!busy);
-        if (state == null) {
-            button.setText("息屏/点亮手机屏幕");
-            return;
+        button.setEnabled(active && !busy);
+        String action = "息屏/点亮手机屏幕", shortAction = "手机屏幕";
+        if (state != null) {
+            if (state.owned) { action = "解除手机息屏控制"; shortAction = "解除息屏"; }
+            else if (state.panelState == Display.STATE_ON) { action = "息屏手机屏幕"; shortAction = "手机息屏"; }
+            else action = "手机未处于点亮状态";
+            String actual = state.panelState == Display.STATE_ON ? "手机屏幕已点亮"
+                    : state.panelState == Display.STATE_OFF ? "手机屏幕已息屏" : "手机屏幕未处于正常点亮状态";
+            status = "上次确认：" + actual + (state.owned ? " · 息屏请求已接收" : " · 系统正常控制");
         }
-        button.setText(state.owned ? "点亮手机屏幕" : state.panelState == Display.STATE_ON
-                ? "息屏手机屏幕" : "手机已由系统息屏");
-        String actual = state.panelState == Display.STATE_ON ? "手机屏幕已点亮"
-                : state.panelState == Display.STATE_OFF ? "手机屏幕已息屏" : "手机屏幕处于低功耗状态";
-        detail.setText(actual + (state.owned ? " · 息屏请求已接收" : " · 系统正常控制"));
+        if (busy) { action = "正在确认手机屏幕"; shortAction = "正在确认"; }
+        button.setText(compact ? shortAction : action);
+        button.setContentDescription(action + " · " + status);
+        button.setTooltipText(action + " · " + status + "。系统自动锁屏仍然生效；点亮不会解锁。");
+        if (detail != null) detail.setText(busy ? "正在确认手机屏幕状态" : status);
     }
 
     private void refresh() {
-        if (!active || busy) return;
+        if (!active || busy || !button.isAttachedToWindow()) return;
+        clicked = false;
         begin();
-        confirmDisplay(generation, id -> request("QUERY", id, generation, result -> {
+        final int ticket = generation;
+        confirmDisplay(ticket, id -> request("QUERY", id, ticket, result -> {
             state = result;
             finish();
         }));
@@ -83,12 +123,12 @@ public final class HandsetPanelControl {
     private void click() {
         if (!active || busy) return;
         State shown = state;
-        if (shown == null) { refresh(); return; }
+        clicked = true;
         begin();
         final int ticket = generation;
         confirmDisplay(ticket, id -> request("QUERY", id, ticket, actual -> {
             state = actual;
-            if (!actual.sameAction(shown)) {
+            if (shown != null && !actual.sameAction(shown)) {
                 finish();
                 toast("手机屏幕状态已变化，请确认后再次点按");
                 return;
@@ -112,38 +152,36 @@ public final class HandsetPanelControl {
     private void begin() {
         busy = true;
         ++generation;
-        main.removeCallbacks(poll);
         main.removeCallbacks(timeout);
         main.postDelayed(timeout, 7500);
         render();
     }
 
     private boolean current(int ticket) {
-        return active && busy && generation == ticket && !activity.isFinishing() && !activity.isDestroyed();
+        return active && busy && generation == ticket && button.isAttachedToWindow();
     }
 
     private void finish() {
         busy = false;
         main.removeCallbacks(timeout);
         render();
-        if (active) main.postDelayed(poll, 3000);
     }
 
     private void fail(String message, boolean notify) {
         if (!active || !busy) return;
         ++generation;
         state = null;
-        detail.setText(message);
+        status = message;
         finish();
         if (notify) toast(message);
     }
 
     private void toast(String text) {
-        Toast.makeText(activity, text, Toast.LENGTH_LONG).show();
+        Toast.makeText(context, text, Toast.LENGTH_LONG).show();
     }
 
     private void confirmDisplay(int ticket, java.util.function.IntConsumer done) {
-        DisplayManager dm = activity.getSystemService(DisplayManager.class);
+        DisplayManager dm = context.getSystemService(DisplayManager.class);
         if (dm == null) { fail("无法读取物理扩展屏状态", true); return; }
         Display[] candidates = preferredDisplay > 0 ? new Display[]{dm.getDisplay(preferredDisplay)}
                 : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
@@ -152,9 +190,9 @@ public final class HandsetPanelControl {
 
     private void confirmCandidate(Display[] candidates, int index, int ticket, java.util.function.IntConsumer done) {
         if (!current(ticket)) return;
-        if (index >= candidates.length) { fail("请先连接物理显示器并进入电脑扩展模式", false); return; }
+        if (index >= candidates.length) { fail("请先连接物理显示器并进入电脑扩展模式", clicked); return; }
         Display display = candidates[index];
-        NativeOutput.confirm(activity, display, ok -> {
+        NativeOutput.confirm(context, display, ok -> {
             if (!current(ticket)) return;
             if (Boolean.TRUE.equals(ok)) done.accept(display.getDisplayId());
             else confirmCandidate(candidates, index + 1, ticket, done);
@@ -164,7 +202,7 @@ public final class HandsetPanelControl {
     private void request(String operation, int id, int ticket, java.util.function.Consumer<State> done) {
         if (!current(ticket)) return;
         try {
-            activity.sendOrderedBroadcast(intent(operation, id), null, identityOptions(), new BroadcastReceiver() {
+            context.sendOrderedBroadcast(intent(operation, id), null, identityOptions(), new BroadcastReceiver() {
                 @Override public void onReceive(Context context, Intent ignored) {
                     if (!current(ticket)) return;
                     Bundle result = getResultExtras(false);
@@ -174,7 +212,7 @@ public final class HandsetPanelControl {
                             || result.getInt("targetDisplayId", -1) != Display.DEFAULT_DISPLAY
                             || !result.containsKey("owned") || !result.containsKey("panelState")) {
                         String error = result == null ? null : result.getString("error");
-                        fail(errorMessage(error), !"QUERY".equals(operation));
+                        fail(errorMessage(error), clicked);
                         return;
                     }
                     State value = new State();
@@ -182,7 +220,7 @@ public final class HandsetPanelControl {
                     value.owned = result.getBoolean("owned");
                     value.panelState = result.getInt("panelState", Display.STATE_UNKNOWN);
                     if (value.panelState == Display.STATE_UNKNOWN) {
-                        fail("无法确认手机屏幕实际状态，请重试", !"QUERY".equals(operation));
+                        fail("无法确认手机屏幕实际状态，请重试", clicked);
                         return;
                     }
                     done.accept(value);

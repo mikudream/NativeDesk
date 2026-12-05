@@ -10,6 +10,8 @@ import android.os.*;
 import android.provider.Settings;
 import android.util.SparseIntArray;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicLong;
 import de.robv.android.xposed.XC_MethodHook;
@@ -32,6 +34,7 @@ final class HandsetPanelPower extends BroadcastReceiver implements DisplayManage
     // Observational hook on the exact physical device call. Never modify platform arguments or results.
     private final ThreadLocal<Boolean> issuing = new ThreadLocal<>();
     private volatile Object ownedPhone;
+    private volatile long ownedSince, ownershipEpoch;
     private long ownGeneration, deadline;
     private Object dockDevice;
     private Context uc;
@@ -62,7 +65,10 @@ final class HandsetPanelPower extends BroadcastReceiver implements DisplayManage
                             // finished afterwards. Never reset a request whose ownership is ambiguous.
                             if (p.thisObject == b.ownedPhone && b.issuing.get() == null) b.generation.incrementAndGet();
                         }
-                    })) b.register();
+                    })) {
+                        b.register();
+                        NativeDeskHooks.safe("myron handset double tap", () -> b.observeDoubleTap(lp.classLoader));
+                    }
                 });
             }
         });
@@ -85,6 +91,57 @@ final class HandsetPanelPower extends BroadcastReceiver implements DisplayManage
         }, all, lifecycle, null, main, Context.RECEIVER_NOT_EXPORTED);
         callMethod(context, "registerReceiverAsUser", this, all, new IntentFilter(ACTION),
                 APP + ".permission.QUERY_DESKTOP", main, Context.RECEIVER_EXPORTED);
+    }
+    // Verified myron OS4 driver gesture 0x24 emits scan 143 (double tap).
+    // Gesture 0x25 emits 354 (single tap). Generic.kl maps 143 to WAKEUP.
+    // Observe the exact OEM policy entry and preserve its arguments, result and exceptions.
+    private void observeDoubleTap(ClassLoader loader) {
+        if (!"myron".equals(Build.DEVICE)
+                || !"Redmi/myron/myron:17/CP2A.260605.016/OS4.0.6.0.XPMCNXM:user/release-keys".equals(Build.FINGERPRINT)) return;
+        Method entry = findMethodExact(findClass("com.android.server.policy.MiuiPhoneWindowManager", loader),
+                "interceptKeyBeforeQueueing", KeyEvent.class, int.class);
+        if (entry.getReturnType() != int.class) return;
+        NativeDeskHooks.hook(entry, new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (p.hasThrowable() || ownedPhone == null) return;
+                try {
+                    KeyEvent e = (KeyEvent)p.args[0];
+                    int flags = (Integer)p.args[1];
+                    long now = SystemClock.uptimeMillis();
+                    if (e == null || e.getAction() != KeyEvent.ACTION_DOWN || e.getRepeatCount() != 0
+                            || e.getKeyCode() != KeyEvent.KEYCODE_WAKEUP || e.getScanCode() != 143
+                            || e.isCanceled() || (e.getFlags() & KeyEvent.FLAG_FROM_SYSTEM) == 0
+                            || (flags & 0x02000000 /* trusted */) == 0 || (flags & 0x01000000 /* injected */) != 0) return;
+                    InputDevice input = e.getDevice();
+                    if (input == null || input.isVirtual() || input.isExternal()
+                            || !"focaltech_ts".equals(input.getName())
+                            || !"34598dd11b35e7777dc6e6e4772cf164a517b11e".equals(input.getDescriptor())
+                            || !input.supportsSource(InputDevice.SOURCE_TOUCHSCREEN)
+                            || !e.isFromSource(InputDevice.SOURCE_KEYBOARD)) return;
+                    long epoch = ownershipEpoch;
+                    Object phone = ownedPhone;
+                    int displayId = (Integer)callMethod(e,"getDisplayId");
+                    if ((displayId != PHONE && displayId != Display.INVALID_DISPLAY)
+                            || e.getEventTime() < ownedSince || e.getEventTime() > now
+                            || now - e.getEventTime() > 1000) return;
+                    main.post(() -> releaseFromDoubleTap(phone, epoch));
+                } catch (Throwable unavailable) { /* observation fails closed */ }
+            }
+        });
+    }
+    private void releaseFromDoubleTap(Object expected, long epoch) {
+        try {
+            if (expected == null || ownedPhone != expected || ownershipEpoch != epoch
+                    || uc == null || SystemClock.elapsedRealtime() >= deadline || !extended(uc,user)) return;
+            synchronized (lock) {
+                Object phone = device(PHONE,true);
+                forgetSuperseded(phone);
+                if (ownedPhone != expected || dockDevice == null || dockDevice != device(external,false)
+                        || policy() != ON || getIntField(phone,"mState") != OFF
+                        || getIntField(phone,"mCommittedState") != OFF) return;
+            }
+            release();
+        } catch (Throwable unavailable) { /* preserve ownership for normal lifecycle cleanup */ }
     }
     private static int currentUser() { return (Integer)callStaticMethod(ActivityManager.class, "getCurrentUser"); }
     private static boolean unlocked(Context c, int u) {
@@ -197,7 +254,8 @@ final class HandsetPanelPower extends BroadcastReceiver implements DisplayManage
                             else if (ownedPhone == null) {
                                 if (policy() != ON || getIntField(phone,"mState") != ON || getIntField(phone,"mCommittedState") != ON) error = "PHONE_NOT_ON";
                                 else {
-                                    ownGeneration = generation.get(); ownedPhone = phone;
+                                    ownGeneration = generation.get(); ownedSince = SystemClock.uptimeMillis();
+                                    ++ownershipEpoch; ownedPhone = phone;
                                     if (!request(OFF)) { ownedPhone = null; error = "OFF_FAILED"; }
                                 }
                             }

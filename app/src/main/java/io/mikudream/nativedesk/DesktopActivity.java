@@ -66,7 +66,6 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
     private GridView mGrid;
     private TextView mTitleView;
     private TextView mBtnWpRefresh;
-    private HandsetPanelControl panel;
     private TextView mHeaderInfo;
     private AppAdapter mAdapter;
     private String mQuery = "";
@@ -178,7 +177,6 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
                 pendingQuery = "";
             }
             mRoot.setVisibility(View.VISIBLE);
-            if (panel != null) panel.start();
             if (pendingWallpaper != null) {
                 saveWallpaper(pendingWallpaper);
                 pendingWallpaper = null;
@@ -195,7 +193,6 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         });
     }
     @Override protected void onPause() {
-        if (panel != null) panel.stop();
         resumed = false; ++ownershipGeneration; confirmationPending = false;
         main.removeCallbacks(ownershipCheck); super.onPause();
     }
@@ -413,21 +410,6 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         top.addView(mHeaderInfo);
 
         mContent.addView(top);
-
-        // Keep the panel action in its own row; compact mode hides only optional header chips.
-        LinearLayout panelRow = new LinearLayout(this);
-        panelRow.setGravity(Gravity.CENTER_VERTICAL);
-        android.widget.Button panelButton = new android.widget.Button(this);
-        panelButton.setTextSize(12);
-        panelRow.addView(panelButton);
-        TextView panelStatus = new TextView(this);
-        panelStatus.setTextColor(0xFFE2E8F0);
-        panelStatus.setTextSize(11);
-        panelStatus.setPadding(dp(8), 0, 0, 0);
-        panelRow.addView(panelStatus, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        panelButton.setTooltipText("系统自动锁屏仍然生效；点亮手机屏幕不会解锁。");
-        mContent.addView(panelRow);
-        panel = new HandsetPanelControl(this, panelButton, panelStatus, target);
 
         mTvEmpty = new TextView(this);
         mTvEmpty.setText("未找到匹配的应用，可尝试输入中文、拼音首字母或英文包名");
