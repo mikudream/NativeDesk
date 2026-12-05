@@ -159,12 +159,15 @@ public final class DockService extends Service implements DisplayManager.Display
             dockBg.setStroke(1, HyperUi.DOCK_STROKE);
             strip.setBackground(dockBg);
             // ee4eca4 buildDockOverlay: home/back, native window controls, tasks, tray.
-            // SystemUI owns split and input routing; never simulate their BridgeClient toggles.
+            // Tiling is a broker operation on existing tasks; it does not toggle SystemUI split.
             shortcut(strip,ctx,"桌面",null);
             addBack(ctx);
             TextView apps=makeDockBtn(ctx,"应用",0x22FFFFFF,Color.WHITE);
             HyperUi.setStartIcon(apps,HyperUi.ICON_SEARCH,Color.WHITE,13,4);
             attachTactilePress(apps,0.9f); apps.setOnClickListener(v->openPanel(ctx,Panel.APPS)); strip.addView(apps);
+            TextView split=makeDockBtn(ctx,"分屏",0x22FFFFFF,Color.WHITE);
+            split.setContentDescription("在此外屏左右平铺两个运行中的窗口，或退出分屏"); split.setFocusable(true);
+            attachTactilePress(split,0.9f); split.setOnClickListener(v->openPanel(ctx,Panel.SPLIT)); strip.addView(split);
             divider(ctx);
             // Scroll long task lists independently so the tray remains reachable.
             android.widget.HorizontalScrollView taskViewport=new android.widget.HorizontalScrollView(ctx){
@@ -279,7 +282,7 @@ public final class DockService extends Service implements DisplayManager.Display
     }
 
     private static int dp(Context ctx,int n){return Math.round(ctx.getResources().getDisplayMetrics().density*n);}
-    enum Panel { CONTROL("控制中心"),APPS("应用"),TASKS("任务"),TOOLS("工具"),NOTIFICATIONS("通知"),MEDIA("声音与媒体"); final String label; Panel(String label){this.label=label;} }
+    enum Panel { CONTROL("控制中心"),APPS("应用"),TASKS("任务"),SPLIT("分屏"),TOOLS("工具"),NOTIFICATIONS("通知"),MEDIA("声音与媒体"); final String label; Panel(String label){this.label=label;} }
     private void openPanel(Context ctx, Panel type){ openPanel(ctx,type,false); }
     private void openPanel(Context ctx, Panel type, boolean fromTop){
         boolean notifications=type==Panel.NOTIFICATIONS, apps=type==Panel.APPS, acceptsKeyboard=apps || type==Panel.TOOLS;
@@ -289,7 +292,7 @@ public final class DockService extends Service implements DisplayManager.Display
             panel=switch(type){
                 case CONTROL -> new ExbDockPanel(ctx,display,t->openPanel(ctx,t),this::closePanel);
                 case APPS -> new DockAppsPanel(ctx,display,this::closePanel);
-                case TASKS -> new ExternalTasks(ctx,display,this::closePanel);
+                case TASKS, SPLIT -> new ExternalTasks(ctx,display,this::closePanel,type==Panel.SPLIT);
                 case TOOLS -> new DeskToolsPanel(ctx,this::closePanel);
                 case MEDIA -> new DockMediaPanel(ctx,this::closePanel);
                 case NOTIFICATIONS -> new NotificationPanel(ctx,this::closePanel);
