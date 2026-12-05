@@ -128,9 +128,10 @@ final class TiledPair {
         Session p = new Session(root,dc,l,r); // both original snapshots before either mode write
         BroadcastReceiver.PendingResult result = receiver.goAsync();
         sessions.put(l.id,p);
-        long deadline = SystemClock.uptimeMillis() + 1700;
+        long deadline = SystemClock.uptimeMillis() + 3000;
         Runnable check = new Runnable() {
             boolean positioned;
+            String phase="position";
             @Override public void run() {
                 boolean ok = false;
                 try {
@@ -163,20 +164,33 @@ final class TiledPair {
                                 Object area = callMethod(t,"getTaskDisplayArea");
                                 require(area != null && callMethod(t,"getParent") == area && callMethod(area,"getDisplayContent") == dc);
                                 callMethod(area,"positionChildAt",Integer.MAX_VALUE,t,false);
+                                // A TDA reorder alone leaves a formerly covered activity stopped on HyperOS.
+                                // Resume each validated existing external root while it is the top one.
+                                phase="resume slot " + j;
+                                callMethod(t,"resumeTopActivityUncheckedLocked");
                             }
-                            positioned = true; require(handler.postDelayed(this,200)); return;
+                            callMethod(dc,"ensureActivitiesVisible",null,true);
+                            positioned = true; phase="await visibility"; require(handler.postDelayed(this,200)); return;
                         }
                         for (int j=0;j<2;j++) {
                             Slot slot = p.slots[j]; Object t = p.live(root,dc,slot);
+                            phase="bounds slot " + j;
                             require(slot.desired.equals(targets[j]) && slot.desired.equals(bounds(t,"getBounds"))
-                                    && slot.desired.equals(bounds(t,"getRequestedOverrideBounds")) && flag(t,"isVisibleRequested"));
+                                    && slot.desired.equals(bounds(t,"getRequestedOverrideBounds")));
+                            phase="visibility slot " + j;
+                            if (!flag(t,"isVisibleRequested") || !flag(slot.s.activity.get(),"isVisibleRequested")) {
+                                // Reconcile only this DisplayContent. Never force a visibility flag or
+                                // declare success for an occluded task. Bound retries before rollback.
+                                callMethod(dc,"ensureActivitiesVisible",null,true);
+                                require(handler.postDelayed(this,160)); return;
+                            }
                         }
                         p.pending = false; ok = true;
                     }
                 } catch (Throwable rejected) {
                     boolean restored;
                     synchronized (lock) { p.pending = false; restored = restore(root,dc,p); }
-                    report(positioned ? "verify" : "position",restored);
+                    report(phase + " (" + rejected.getClass().getSimpleName() + ")",restored);
                 } finally {
                     if (!p.pending) finish(result,ok);
                 }
