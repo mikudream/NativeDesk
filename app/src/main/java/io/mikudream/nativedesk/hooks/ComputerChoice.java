@@ -106,6 +106,9 @@ final class ComputerChoice {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (p.hasThrowable()) return;
                     NativeDeskHooks.safe("connection choice", () -> {
+                        // R8's synthetic coroutine re-entry may no longer carry the pending
+                        // object; only the original call identifies the display unambiguously.
+                        if (p.args[targetArg] == null || !(p.args[choiceArg] instanceof Boolean)) return;
                         int id = readField ? XposedHelpers.getIntField(p.args[targetArg], "id")
                                 : (Integer) XposedHelpers.callMethod(p.args[targetArg], "getId");
                         NativeDeskHooks.log("connection choice: display=" + id + " mirror=" + p.args[choiceArg]);

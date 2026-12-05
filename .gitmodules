@@ -1,0 +1,3 @@
+[submodule "upstream/ExtBridge"]
+	path = upstream/ExtBridge
+	url = https://github.com/duppjuzo/ExtBridge.git

@@ -44,6 +44,10 @@ public final class DockService extends Service implements DisplayManager.Display
     private DisplayManager dm;
     private String mountedKey;
     private View panel;
+    private Panel panelType;
+    private DockStatusTray tray;
+    private boolean trayPressed;
+    private final Runnable dismissControl = () -> { if(panelType==Panel.CONTROL && !trayPressed) closePanel(); };
     private boolean gestureActive;
     private final android.content.BroadcastReceiver fromSystemUi=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context c, Intent i){
@@ -147,20 +151,39 @@ public final class DockService extends Service implements DisplayManager.Display
             dockBg.setCornerRadius(dp(ctx, 22));
             dockBg.setStroke(1, HyperUi.DOCK_STROKE);
             strip.setBackground(dockBg);
-            shortcut(ctx,"返回桌面",null);
+            // ee4eca4 buildDockOverlay: home/back, native window controls, tasks, tray.
+            // SystemUI owns split and input routing; never simulate their BridgeClient toggles.
+            shortcut(strip,ctx,"桌面",null);
             addBack(ctx);
-            for(Panel type: new Panel[]{Panel.APPS,Panel.TASKS,Panel.TOOLS,Panel.NOTIFICATIONS}) {
-                TextView b=makeDockBtn(ctx,type.label,0x22FFFFFF,Color.WHITE);
-                attachTactilePress(b,0.9f); b.setOnClickListener(v->openPanel(ctx,type)); strip.addView(b);
-            }
-            strip.addView(new DockRunningApps(ctx,d));
+            TextView apps=makeDockBtn(ctx,"应用",0x22FFFFFF,Color.WHITE);
+            HyperUi.setStartIcon(apps,HyperUi.ICON_SEARCH,Color.WHITE,13,4);
+            attachTactilePress(apps,0.9f); apps.setOnClickListener(v->openPanel(ctx,Panel.APPS)); strip.addView(apps);
+            divider(ctx);
+            // Scroll long task lists independently so the tray remains reachable.
+            android.widget.HorizontalScrollView taskViewport=new android.widget.HorizontalScrollView(ctx){
+                @Override protected void onMeasure(int width,int height){
+                    int available=getResources().getDisplayMetrics().widthPixels/3;
+                    super.onMeasure(MeasureSpec.makeMeasureSpec(Math.max(1,available),MeasureSpec.AT_MOST),height);
+                }
+            };
+            taskViewport.setHorizontalScrollBarEnabled(false);
+            LinearLayout tasks=new LinearLayout(ctx); tasks.setGravity(Gravity.CENTER_VERTICAL);
+            tasks.addView(new DockRunningApps(ctx,d)); taskViewport.addView(tasks); strip.addView(taskViewport);
             for (String entry:recent.split("\n")) {
                 ComponentName c=ComponentName.unflattenFromString(entry); if(c==null) continue;
-                try { ActivityInfo a=ctx.getPackageManager().getActivityInfo(c,0); if(a.enabled && a.exported) shortcut(ctx,a.loadLabel(ctx.getPackageManager()),c); }
+                try { ActivityInfo a=ctx.getPackageManager().getActivityInfo(c,0); if(a.enabled && a.exported) shortcut(tasks,ctx,a.loadLabel(ctx.getPackageManager()),c); }
                 catch(PackageManager.NameNotFoundException removed) { /* stale shortcut */ }
             }
-            DockStatusTray tray=new DockStatusTray(ctx); tray.setContentDescription("手机状态，点击打开声音与媒体"); tray.setFocusable(true);
-            tray.setOnClickListener(v->openPanel(ctx,Panel.MEDIA)); strip.addView(tray);
+            divider(ctx);
+            tray=new DockStatusTray(ctx); tray.setContentDescription("手机状态，打开或关闭控制中心"); tray.setFocusable(true);
+            tray.setOnTouchListener((v,e)->{
+                switch(e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN: trayPressed=true; main.removeCallbacks(dismissControl); break;
+                    case MotionEvent.ACTION_UP: case MotionEvent.ACTION_CANCEL: trayPressed=false; break;
+                }
+                return false;
+            });
+            tray.setOnClickListener(v->{ if(panelType==Panel.CONTROL) closePanel(); else openPanel(ctx,Panel.CONTROL); }); strip.addView(tray);
             dockGrip=makeDockBtn(ctx,"▴ Dock",0x22FFFFFF,Color.WHITE); strip.addView(dockGrip); dockGrip.setVisibility(View.GONE);
             dockGrip.setOnClickListener(v->{compact(false);scheduleCollapse();}); scheduleCollapse();
             WindowManager.LayoutParams lp=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -173,7 +196,12 @@ public final class DockService extends Service implements DisplayManager.Display
             return true;
         } catch (RuntimeException rejectedOrRemoved) { stopDock(); return false; }
     }
-    private void shortcut(Context ctx,CharSequence text,ComponentName component) {
+    private void divider(Context ctx) {
+        View bar=new View(ctx); bar.setBackgroundColor(HyperUi.DOCK_STROKE);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(ctx,1),dp(ctx,20));
+        lp.setMargins(dp(ctx,4),0,dp(ctx,4),0); strip.addView(bar,lp);
+    }
+    private void shortcut(LinearLayout group,Context ctx,CharSequence text,ComponentName component) {
         TextView b = makeDockBtn(ctx, text.toString(), component == null ? 0x2AFFFFFF : 0x22FFFFFF, Color.WHITE);
         b.setMaxEms(8); b.setEllipsize(TextUtils.TruncateAt.END);
         if (component == null) HyperUi.setStartIcon(b, HyperUi.ICON_APPS, Color.WHITE, 12.5f, 4f);
@@ -185,9 +213,10 @@ public final class DockService extends Service implements DisplayManager.Display
         attachTactilePress(b, 0.90f);
         b.setOnClickListener(v->{
             Display d=target(); if (!DesktopActivity.valid(this,d)) { stopDock(); return; }
+            closePanel();
             boolean opened=component==null ? DesktopActivity.open(ctx,d) : DesktopActivity.launchApp(ctx,d,component);
             if (!opened) android.widget.Toast.makeText(ctx,"无法在外屏启动",android.widget.Toast.LENGTH_SHORT).show();
-        }); strip.addView(b);
+        }); group.addView(b);
     }
     private void addBack(Context ctx) {
         TextView b=makeDockBtn(ctx,"返回",0x22FFFFFF,Color.WHITE);
@@ -243,13 +272,14 @@ public final class DockService extends Service implements DisplayManager.Display
     }
 
     private static int dp(Context ctx,int n){return Math.round(ctx.getResources().getDisplayMetrics().density*n);}
-    private enum Panel { APPS("应用"),TASKS("任务"),TOOLS("工具"),NOTIFICATIONS("通知"),MEDIA("声音与媒体"); final String label; Panel(String label){this.label=label;} }
+    enum Panel { CONTROL("控制中心"),APPS("应用"),TASKS("任务"),TOOLS("工具"),NOTIFICATIONS("通知"),MEDIA("声音与媒体"); final String label; Panel(String label){this.label=label;} }
     private void openPanel(Context ctx, Panel type){
         boolean notifications=type==Panel.NOTIFICATIONS, apps=type==Panel.APPS, acceptsKeyboard=apps || type==Panel.TOOLS;
         Display display=target(); if(wm==null || strip==null || !DesktopActivity.valid(this,display))return;
         closePanel(); compact(false); main.removeCallbacks(collapse);
         try {
             panel=switch(type){
+                case CONTROL -> new ExbDockPanel(ctx,display,t->openPanel(ctx,t),this::closePanel);
                 case APPS -> new DockAppsPanel(ctx,display,this::closePanel);
                 case TASKS -> new ExternalTasks(ctx,display,this::closePanel);
                 case TOOLS -> new DeskToolsPanel(ctx,this::closePanel);
@@ -262,11 +292,27 @@ public final class DockService extends Service implements DisplayManager.Display
             if(acceptsKeyboard) lp.softInputMode=WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN;
             lp.gravity=notifications?Gravity.TOP|Gravity.START:Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL;
             lp.y=dp(ctx,notifications?32:66); lp.setTitle("NativeDesk "+type.name().toLowerCase(java.util.Locale.ROOT));
-            wm.addView(panel,lp);
+            if(type==Panel.CONTROL) {
+                // Align the card's right edge with the tray, clamped inside the external display.
+                lp.width=Math.min(bounds.width(),dp(ctx,354));
+                lp.height=Math.min(lp.height,dp(ctx,338));
+                int[] pos=new int[2]; tray.getLocationOnScreen(pos);
+                lp.gravity=Gravity.BOTTOM|Gravity.LEFT;
+                lp.x=Math.max(0,Math.min(bounds.width()-lp.width,pos[0]+tray.getWidth()-bounds.left-lp.width));
+                lp.y=Math.max(dp(ctx,8),bounds.bottom-pos[1]+dp(ctx,8));
+                lp.height=Math.min(lp.height,Math.max(1,bounds.height()-lp.y));
+                lp.flags|=WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+                panel.setOnTouchListener((v,e)->{
+                    if(e.getActionMasked()==MotionEvent.ACTION_OUTSIDE && !trayPressed){main.removeCallbacks(dismissControl); main.postDelayed(dismissControl,100);}
+                    return false;
+                });
+            }
+            wm.addView(panel,lp); panelType=type;
+            if(type==Panel.CONTROL) tray.setBackgroundTintList(android.content.res.ColorStateList.valueOf(HyperUi.HYPER_BLUE));
         } catch(RuntimeException unavailable){closePanel();}
     }
-    private void closePanel(){View old=panel; panel=null; if(old!=null && wm!=null)try{wm.removeViewImmediate(old);}catch(RuntimeException ignored){} scheduleCollapse();}
-    private void detach() { closePanel(); pointerInside=false; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mountedKey=null; }
+    private void closePanel(){main.removeCallbacks(dismissControl); panelType=null; if(tray!=null)tray.setBackgroundTintList(null); View old=panel; panel=null; if(old!=null && wm!=null)try{wm.removeViewImmediate(old);}catch(RuntimeException ignored){} scheduleCollapse();}
+    private void detach() { closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mountedKey=null; }
     private void stopDock() { claimGesture(false); ++generation; pending=false; main.removeCallbacks(audit); detach(); id=-1; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
     @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
     @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }

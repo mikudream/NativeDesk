@@ -5,94 +5,104 @@ import android.app.ActivityOptions;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.RenderEffect;
 import android.graphics.Shader;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.icu.text.Transliterator;
 import android.os.Build;
-import android.util.TypedValue;
-import android.view.KeyEvent;
-import android.view.inputmethod.EditorInfo;
-import android.widget.ImageView;
-import android.widget.FrameLayout;
-import android.graphics.drawable.Drawable;
-import android.hardware.display.DisplayManager;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
-import android.view.Display;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.GridView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import android.hardware.display.DisplayManager;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Display;
 
-/** External-only app drawer. SystemUI/WindowManager retain ownership of navigation and windows. */
+/** Frontend rebased from ExtBridge ee4eca4b793311d1f41e10fb0c38b0ba3155e369, helper/src/com/extbridge/helper/LauncherActivity.java. */
 public final class DesktopActivity extends Activity implements DisplayManager.DisplayListener {
+    private static class AppEntry {
+        String label;
+        String pkg;
+        String cls;
+        String searchBlob;
+        Drawable icon;
+    }
+
+    private final List<AppEntry> mAllApps = new ArrayList<>();
+    private final List<AppEntry> mApps = new ArrayList<>();
+    private FrameLayout mRoot;
+    private ImageView mWallpaperView;
+    private LinearLayout mContent;
+    private EditText mSearchInput;
+    private TextView mBtnClear;
+    private TextView mTvEmpty;
+    private GridView mGrid;
+    private TextView mTitleView;
+    private TextView mBtnWpRefresh;
+    private TextView mHeaderInfo;
+    private AppAdapter mAdapter;
+    private String mQuery = "";
+    private int mAppliedDensityDpi = 0;
+    private boolean mCompactWindow = false;
+    private int mLastLayoutW = 0;
+    private int mLastLayoutH = 0;
+    private boolean mWasStopped = false;
     private DisplayManager displays;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ArrayList<App> apps = new ArrayList<>(), shown = new ArrayList<>();
-    private EditText search;
-    private FrameLayout mRoot;
-    private GridView mGrid;
-    private ImageView mWallpaperView;
-    private TextView mTvEmpty, mBtnClear;
     private int wallpaperGeneration;
-
-    private AppsAdapter adapter;
     private int target = -1;
     private boolean resumed, confirmationPending, needsReload, dockRequested;
     private int ownershipGeneration;
     private int loadGeneration;
 
+    private String pendingQuery = "";
+    private android.net.Uri pendingWallpaper;
+
     static boolean valid(Context ctx, Display d) {
-        return d != null && d.getDisplayId() > Display.DEFAULT_DISPLAY && d.isValid() && NativeOutput.isDesktop(ctx, d);
+        return NativeDesktopBackend.isActive(ctx, d);
     }
-    /** Open from a foreground activity or from a user-clicked overlay; never retry on display zero. */
+
     public static boolean open(Context ctx, Display d) {
-        if (!valid(ctx, d)) return false;
-        try {
-            Intent i = new Intent(ctx, DesktopActivity.class).setAction(Intent.ACTION_MAIN)
-                    .addCategory(Intent.CATEGORY_SECONDARY_HOME)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            ctx.startActivity(i, ActivityOptions.makeBasic().setLaunchDisplayId(d.getDisplayId()).toBundle());
-            return true;
-        } catch (RuntimeException rejected) { return false; }
+        return NativeDesktopBackend.openHome(ctx, d);
     }
 
     static boolean launchApp(Context ctx, Display d, ComponentName component) {
-        if (component == null || !valid(ctx, d)) return false;
-        try {
-            // Require a current, launchable app entry. No HOME intent, task manipulation, or forced window mode.
-            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(component.getPackageName());
-            boolean available = false;
-            for (ResolveInfo r : ctx.getPackageManager().queryIntentActivities(i, 0)) {
-                ActivityInfo a = r.activityInfo;
-                if (a != null && a.exported && component.getClassName().equals(a.name)) { available = true; break; }
-            }
-            if (!available || !valid(ctx, d)) return false;
-            i.setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(i, ActivityOptions.makeBasic().setLaunchDisplayId(d.getDisplayId()).toBundle());
-            DockService.remember(ctx, component);
-            return true;
-        } catch (RuntimeException rejected) { return false; }
+        return NativeDesktopBackend.launchApp(ctx, d, component);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private float dpF(float v) {
+        return v * getResources().getDisplayMetrics().density;
     }
 
     @Override protected void onCreate(Bundle saved) {
@@ -103,25 +113,156 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         displays = getSystemService(DisplayManager.class);
         // onResume requests SystemUI confirmation before rendering anything.
         displays.registerDisplayListener(this, main);
+        mAppliedDensityDpi = getResources().getConfiguration().densityDpi;
+        if (saved != null) pendingQuery = saved.getString("desktopQuery", "");
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                        this::handleDesktopBack);
+            } catch (Throwable ignored) {}
+        }
     }
+
+    private void handleDesktopBack() {
+        if (mQuery != null && !mQuery.isEmpty()) {
+            clearSearch();
+            return;
+        }
+        if (mSearchInput != null && mSearchInput.hasFocus()) {
+            mSearchInput.clearFocus();
+            if (mRoot != null) mRoot.requestFocus();
+        }
+        // Stay on secondary HOME when Back has no remaining search state to clear.
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putString("desktopQuery", mSearchInput == null ? pendingQuery : mSearchInput.getText().toString());
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true; needsReload = true; dockRequested = false;
+        if (mRoot != null) mRoot.setVisibility(View.INVISIBLE);
+        checkOwnership();
+    }
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) maybeShowDock();
+    }
+    private void maybeShowDock() {
+        if (!dockRequested && resumed && !confirmationPending && hasWindowFocus() && mRoot != null
+                && mRoot.getVisibility() == View.VISIBLE && onTarget()) {
+            dockRequested = true;
+            DockService.show(this, target);
+        }
+    }
+    private final Runnable ownershipCheck = this::checkOwnership;
+    private void checkOwnership() {
+        if (!resumed || isFinishing() || isDestroyed()) return;
+        Display d = getDisplay();
+        if (target <= 0 || d == null || !d.isValid() || d.getDisplayId() != target) { finish(); return; }
+        if (confirmationPending) return;
+        if (mRoot != null && !valid(this, d)) mRoot.setVisibility(View.INVISIBLE);
+        confirmationPending = true;
+        final int generation = ++ownershipGeneration;
+        NativeOutput.confirm(this, d, ok -> {
+            if (generation != ownershipGeneration || !resumed || isFinishing() || isDestroyed()) return;
+            confirmationPending = false;
+            if (!Boolean.TRUE.equals(ok) || !onTarget()) { finish(); return; }
+            if (mRoot == null) {
+                buildUi();
+                mSearchInput.setText(pendingQuery);
+                pendingQuery = "";
+            }
+            mRoot.setVisibility(View.VISIBLE);
+            if (pendingWallpaper != null) {
+                saveWallpaper(pendingWallpaper);
+                pendingWallpaper = null;
+                needsReload = true;
+            }
+            if (needsReload) {
+                needsReload = false;
+                showResumedContent();
+                loadAppsAsync();
+                loadWallpaper();
+            }
+            maybeShowDock();
+            main.removeCallbacks(ownershipCheck); main.postDelayed(ownershipCheck, 3000);
+        });
+    }
+    @Override protected void onPause() {
+        resumed = false; ++ownershipGeneration; confirmationPending = false;
+        main.removeCallbacks(ownershipCheck); super.onPause();
+    }
+    @Override protected void onDestroy() {
+        if (displays != null) displays.unregisterDisplayListener(this);
+        main.removeCallbacksAndMessages(null); super.onDestroy();
+    }
+
+    private void showResumedContent() {
+        if (mWasStopped && mContent != null) {
+            mWasStopped = false;
+            mContent.animate().cancel();
+            mContent.setScaleX(0.965f);
+            mContent.setScaleY(0.965f);
+            mContent.setAlpha(0.84f);
+            mContent.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setDuration(220L)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+                    .start();
+        }
+        adjustColumns();
+        refreshHeader();
+    }
+
+    @Override
+    protected void onStop() {
+        mWasStopped = true;
+        if (mContent != null) mContent.animate().cancel();
+        super.onStop();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        checkOwnership();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (newConfig != null && newConfig.densityDpi != 0 && newConfig.densityDpi != mAppliedDensityDpi) {
+            recreate();
+            return;
+        }
+        adjustColumns();
+        refreshHeader();
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (search == null || !onTarget()) return super.onKeyDown(keyCode, event);
-        if (keyCode == KeyEvent.KEYCODE_ESCAPE && search.length() > 0) {
+        if (mSearchInput == null || !onTarget()) return super.onKeyDown(keyCode, event);
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE && !mQuery.isEmpty()) {
             clearSearch();
             return true;
         }
-        if (search != null && !search.hasFocus()) {
+        if (mSearchInput != null && !mSearchInput.hasFocus()) {
             boolean isSlash = (keyCode == KeyEvent.KEYCODE_SLASH);
             boolean isCtrlF = (keyCode == KeyEvent.KEYCODE_F && event != null && event.isCtrlPressed());
             int ch = event != null ? event.getUnicodeChar() : 0;
             if (isSlash || isCtrlF) {
-                search.requestFocus();
+                mSearchInput.requestFocus();
                 return true;
             }
             if (ch >= 0x20 && !Character.isISOControl(ch) && (ch < 0xE000)) {
-                search.requestFocus();
-                search.append(String.valueOf((char) ch));
+                mSearchInput.requestFocus();
+                mSearchInput.append(String.valueOf((char) ch));
                 return true;
             }
         }
@@ -156,7 +297,7 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Layer 3: Foreground desktop layout
-        LinearLayout mContent = new LinearLayout(this);
+        mContent = new LinearLayout(this);
         mContent.setOrientation(LinearLayout.VERTICAL);
         mContent.setPadding(dp(26), dp(14), dp(26), dp(62));
         mContent.setFocusable(true);
@@ -168,8 +309,8 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.setPadding(dp(4), 0, dp(4), dp(12));
 
-        TextView mTitleView = new TextView(this);
-        mTitleView.setText("NativeDesk 桌面");
+        mTitleView = new TextView(this);
+        mTitleView.setText("NativeDesk 扩展桌面");
         mTitleView.setTextColor(Color.WHITE);
         mTitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f);
         mTitleView.getPaint().setFakeBoldText(true);
@@ -196,34 +337,34 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         siLp.rightMargin = dp(7);
         searchBox.addView(searchIcon, siLp);
 
-        search = new EditText(this);
-        search.setHint("搜索应用 / 拼音首字母 / 包名 (回车启动)");
-        search.setHintTextColor(0xFFAAB8CC);
-        search.setTextColor(Color.WHITE);
-        search.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
-        search.setSingleLine(true);
-        search.setBackgroundColor(Color.TRANSPARENT);
-        search.setPadding(dp(2), dp(3), dp(6), dp(3));
-        search.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        search.addTextChangedListener(new TextWatcher() {
+        mSearchInput = new EditText(this);
+        mSearchInput.setHint("搜索应用 / 拼音首字母 / 包名 (回车启动)");
+        mSearchInput.setHintTextColor(0xFFAAB8CC);
+        mSearchInput.setTextColor(Color.WHITE);
+        mSearchInput.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
+        mSearchInput.setSingleLine(true);
+        mSearchInput.setBackgroundColor(Color.TRANSPARENT);
+        mSearchInput.setPadding(dp(2), dp(3), dp(6), dp(3));
+        mSearchInput.setImeOptions(EditorInfo.IME_ACTION_GO | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        mSearchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
-                filter();
+                applyFilter(s == null ? "" : s.toString());
             }
         });
-        search.setOnEditorActionListener((v, actionId, ev) -> {
+        mSearchInput.setOnEditorActionListener((v, actionId, ev) -> {
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH
                     || actionId == EditorInfo.IME_ACTION_DONE
                     || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_UP)) {
-                if (!shown.isEmpty()) {
-                    launchApp(shown.get(0));
+                if (!mApps.isEmpty()) {
+                    launchApp(mApps.get(0));
                 }
                 return true;
             }
             return false;
         });
-        searchBox.addView(search, new LinearLayout.LayoutParams(
+        searchBox.addView(mSearchInput, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         mBtnClear = new TextView(this);
@@ -239,7 +380,7 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         sbLp.rightMargin = dp(12);
         top.addView(searchBox, sbLp);
 
-        TextView mBtnWpRefresh = new TextView(this);
+        mBtnWpRefresh = new TextView(this);
         mBtnWpRefresh.setText("选择壁纸");
         mBtnWpRefresh.setTextColor(0xFFE2E8F0);
         mBtnWpRefresh.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
@@ -257,7 +398,7 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         wpLp.rightMargin = dp(10);
         top.addView(mBtnWpRefresh, wpLp);
 
-        TextView mHeaderInfo = new TextView(this);
+        mHeaderInfo = new TextView(this);
         mHeaderInfo.setTextColor(0xFFE0F2FE);
         mHeaderInfo.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
         mHeaderInfo.setPadding(dp(11), dp(5), dp(11), dp(5));
@@ -281,18 +422,16 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         mGrid = new GridView(this);
-        mGrid.setColumnWidth(dp(145));
-        mGrid.setNumColumns(GridView.AUTO_FIT);
         mGrid.setVerticalSpacing(dp(12));
         mGrid.setHorizontalSpacing(dp(8));
         mGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
         mGrid.setSelector(new ColorDrawable(Color.TRANSPARENT));
         mGrid.setClipToPadding(false);
-        adapter = new AppsAdapter();
-        mGrid.setAdapter(adapter);
+        mAdapter = new AppAdapter();
+        mGrid.setAdapter(mAdapter);
         mGrid.setOnItemClickListener((parent, view, position, id) -> {
-            if (position >= 0 && position < shown.size()) {
-                launchApp(shown.get(position));
+            if (position >= 0 && position < mApps.size()) {
+                launchApp(mApps.get(position));
             }
         });
         mContent.addView(mGrid, new LinearLayout.LayoutParams(
@@ -301,56 +440,24 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         mRoot.addView(mContent, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        mHeaderInfo.setText("Display #" + target);
+        mRoot.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            int w = r - l;
+            int h = b - t;
+            if (Math.abs(w - mLastLayoutW) > 6 || Math.abs(h - mLastLayoutH) > 6) {
+                mLastLayoutW = w;
+                mLastLayoutH = h;
+                mRoot.post(() -> {
+                    adjustColumns();
+                    refreshHeader();
+                });
+            }
+        });
         setContentView(mRoot);
         mContent.requestFocus();
-        loadWallpaper();
+        adjustColumns();
+        refreshHeader();
     }
-    @Override protected void onResume() {
-        super.onResume();
-        resumed = true; needsReload = true; dockRequested = false;
-        if (mRoot != null) mRoot.setVisibility(View.INVISIBLE);
-        checkOwnership();
-    }
-    @Override public void onWindowFocusChanged(boolean focused) {
-        super.onWindowFocusChanged(focused);
-        if (focused) maybeShowDock();
-    }
-    private void maybeShowDock() {
-        if (!dockRequested && resumed && !confirmationPending && hasWindowFocus() && mRoot != null
-                && mRoot.getVisibility() == View.VISIBLE && onTarget()) {
-            dockRequested = true;
-            DockService.show(this, target);
-        }
-    }
-    private final Runnable ownershipCheck = this::checkOwnership;
-    private void checkOwnership() {
-        if (!resumed || isFinishing() || isDestroyed()) return;
-        Display d = getDisplay();
-        if (target <= 0 || d == null || !d.isValid() || d.getDisplayId() != target) { finish(); return; }
-        if (confirmationPending) return;
-        if (mRoot != null && !valid(this, d)) mRoot.setVisibility(View.INVISIBLE);
-        confirmationPending = true;
-        final int generation = ++ownershipGeneration;
-        NativeOutput.confirm(this, d, ok -> {
-            if (generation != ownershipGeneration || !resumed || isFinishing() || isDestroyed()) return;
-            confirmationPending = false;
-            if (!Boolean.TRUE.equals(ok) || !onTarget()) { finish(); return; }
-            if (mRoot == null) buildUi();
-            mRoot.setVisibility(View.VISIBLE);
-            if (needsReload) { needsReload = false; reload(); }
-            maybeShowDock();
-            main.removeCallbacks(ownershipCheck); main.postDelayed(ownershipCheck, 3000);
-        });
-    }
-    @Override protected void onPause() {
-        resumed = false; ++ownershipGeneration; confirmationPending = false;
-        main.removeCallbacks(ownershipCheck); super.onPause();
-    }
-    @Override protected void onDestroy() {
-        if (displays != null) displays.unregisterDisplayListener(this);
-        main.removeCallbacksAndMessages(null); super.onDestroy();
-    }
+
     // Newer Android versions restrict reading the user's live/system wallpaper. Keep the original
     // ExtBridge blurred image + scrim, but source it from a user-selected document or the public
     // built-in wallpaper, without privileged permissions or a remote screenshot service.
@@ -365,9 +472,15 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
     }
     @Override protected void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req, result, data);
-        if (req != PICK_WALLPAPER || result != RESULT_OK || data == null || data.getData() == null || !onTarget()) return;
-        android.net.Uri uri = data.getData();
-        if (!"content".equals(uri.getScheme())) return;
+        if (req != PICK_WALLPAPER || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (!"content".equals(data.getData().getScheme())) return;
+        // The picker may outlive the display lease. Don't discard the selection or persist its
+        // permission until the returning Activity is confirmed on its original display.
+        pendingWallpaper = data.getData();
+        checkOwnership();
+    }
+
+    private void saveWallpaper(android.net.Uri uri) {
         try {
             getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (SecurityException denied) { Toast.makeText(this, "无法保存此图片的读取权限", Toast.LENGTH_SHORT).show(); return; }
@@ -376,7 +489,6 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         if (!prior.isEmpty() && !prior.equals(uri.toString())) try {
             getContentResolver().releasePersistableUriPermission(android.net.Uri.parse(prior), Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (SecurityException ignored) {}
-        loadWallpaper();
     }
     private void loadWallpaper() {
         final int generation = ++wallpaperGeneration;
@@ -399,41 +511,115 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
             main.post(() -> { if (generation == wallpaperGeneration && !isFinishing() && !isDestroyed()) mWallpaperView.setImageDrawable(ready); });
         }, "DesktopWallpaper").start();
     }
-    private float dpF(float v) { return v * getResources().getDisplayMetrics().density; }
-    private void clearSearch() { search.setText(""); mRoot.requestFocus(); }
-    private void launchApp(App app) {
-        if (!launchApp(this, getDisplay(), app.name)) Toast.makeText(this, "无法在外屏打开该应用", Toast.LENGTH_SHORT).show();
-    }
-    private boolean onTarget() {
-        Display d = getDisplay(); return target > 0 && d != null && d.getDisplayId() == target && valid(this, d);
-    }
-    @Override public void onDisplayAdded(int id) {}
-    @Override public void onDisplayChanged(int id) { if (id == target) checkOwnership(); }
-    @Override public void onDisplayRemoved(int id) { if (id == target) finish(); }
 
-    private void reload() {
+    private void clearSearch() {
+        if (mSearchInput != null) mSearchInput.setText("");
+        if (mRoot != null) mRoot.requestFocus();
+    }
+
+    private void applyFilter(String raw) {
+        mQuery = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        if (mBtnClear != null) {
+            mBtnClear.setVisibility(mQuery.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+        mApps.clear();
+        if (mQuery.isEmpty()) {
+            mApps.addAll(mAllApps);
+        } else {
+            for (AppEntry e : mAllApps) {
+                if (e.searchBlob.contains(mQuery)) {
+                    mApps.add(e);
+                }
+            }
+        }
+        boolean empty = !mQuery.isEmpty() && mApps.isEmpty();
+        if (mTvEmpty != null) mTvEmpty.setVisibility(empty ? View.VISIBLE : View.GONE);
+        if (mGrid != null) mGrid.setVisibility(empty ? View.GONE : View.VISIBLE);
+        if (mAdapter != null) mAdapter.notifyDataSetChanged();
+    }
+
+    private void adjustColumns() {
+        if (mGrid == null) return;
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        int winW = (mRoot != null && mRoot.getWidth() > 0) ? mRoot.getWidth() : dm.widthPixels;
+
+        boolean compact = winW < 660 * dm.density || isInMultiWindowMode();
+        float density = Math.max(0.5f, dm.density);
+        float dpW = winW / density - (compact ? 24f : 52f);
+        int cols = compact
+                ? Math.max(3, Math.min(8, Math.round(dpW / 108f)))
+                : Math.max(5, Math.min(14, Math.round(dpW / 165f)));
+        mGrid.setNumColumns(cols);
+        if (compact != mCompactWindow) {
+            mCompactWindow = compact;
+            if (mContent != null) {
+                mContent.setPadding(
+                        dp(compact ? 12 : 26), dp(compact ? 10 : 14),
+                        dp(compact ? 12 : 26), dp(compact ? 60 : 62));
+            }
+            mGrid.setVerticalSpacing(dp(compact ? 8 : 12));
+            mGrid.setHorizontalSpacing(dp(compact ? 5 : 8));
+            if (mAdapter != null) mAdapter.notifyDataSetChanged();
+        }
+    }
+
+    private void refreshHeader() {
+        if (mHeaderInfo == null) return;
+        boolean compact = mCompactWindow;
+        if (mTitleView != null) {
+            mTitleView.setText(compact ? "NativeDesk" : "NativeDesk 扩展桌面");
+            mTitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, compact ? 13f : 15f);
+        }
+        if (mBtnWpRefresh != null) mBtnWpRefresh.setVisibility(compact ? View.GONE : View.VISIBLE);
+        if (mHeaderInfo != null) mHeaderInfo.setVisibility(compact ? View.GONE : View.VISIBLE);
+        if (mSearchInput != null) {
+            mSearchInput.setHint(compact ? "搜索应用..." : "搜索应用名 / 拼音首字母 / 包名 (回车打开)");
+        }
+        Display display = getDisplay();
+        if (display != null) {
+            Display.Mode mode = display.getMode();
+            mHeaderInfo.setText(mode.getPhysicalWidth() + "×" + mode.getPhysicalHeight() + " · "
+                    + getResources().getConfiguration().densityDpi + "dpi · " + Math.round(display.getRefreshRate()) + "Hz");
+        }
+    }
+
+    private void loadAppsAsync() {
         final int generation = ++loadGeneration;
         new Thread(() -> {
             PackageManager pm = getPackageManager();
-            List<ResolveInfo> ris = pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
+            Intent q = new Intent(Intent.ACTION_MAIN, null);
+            q.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> ris = pm.queryIntentActivities(q, 0);
             Collections.sort(ris, new ResolveInfo.DisplayNameComparator(pm));
-            ArrayList<App> loaded = new ArrayList<>(); HashSet<ComponentName> seen = new HashSet<>();
+
             Transliterator hanLatin = null;
-            try { hanLatin = Transliterator.getInstance("Han-Latin; NFD; [:Nonspacing Mark:] Remove; NFC"); } catch (RuntimeException ignored) {}
-            for (ResolveInfo r : ris) {
-                ActivityInfo a = r.activityInfo;
-                if (a == null || !a.exported || getPackageName().equals(a.packageName)) continue;
-                ComponentName name = new ComponentName(a.packageName, a.name);
-                if (!seen.add(name)) continue;
-                String label = String.valueOf(r.loadLabel(pm));
-                loaded.add(new App(name, label, r.loadIcon(pm), buildSearchBlob(label, a.packageName, hanLatin)));
+            try {
+                hanLatin = Transliterator.getInstance("Han-Latin; NFD; [:Nonspacing Mark:] Remove; NFC");
+            } catch (Throwable ignored) {}
+
+            List<AppEntry> loaded = new ArrayList<>(ris.size());
+            for (ResolveInfo ri : ris) {
+                if (ri.activityInfo == null || !ri.activityInfo.exported) continue;
+                String pkg = ri.activityInfo.packageName;
+                String cls = ri.activityInfo.name;
+                if (getPackageName().equals(pkg)) continue;
+                AppEntry e = new AppEntry();
+                e.pkg = pkg;
+                e.cls = cls;
+                e.label = String.valueOf(ri.loadLabel(pm));
+                e.searchBlob = buildSearchBlob(e.label, pkg, hanLatin);
+                try { e.icon = ri.loadIcon(pm); } catch (Throwable ignored) {}
+                loaded.add(e);
             }
-            main.post(() -> {
+            runOnUiThread(() -> {
                 if (generation != loadGeneration || isFinishing() || isDestroyed()) return;
-                apps.clear(); apps.addAll(loaded); filter();
+                mAllApps.clear();
+                mAllApps.addAll(loaded);
+                applyFilter(mQuery);
             });
-        }, "NativeDeskApps").start();
+        }).start();
     }
+
     private static String buildSearchBlob(String label, String pkg, Transliterator hanLatin) {
         StringBuilder sb = new StringBuilder();
         String lbl = label == null ? "" : label.toLowerCase(Locale.ROOT);
@@ -452,27 +638,34 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
         return sb.toString();
     }
 
-    private void filter() {
-        String q = search.getText().toString().trim().toLowerCase(Locale.ROOT); shown.clear();
-        for (App app : apps) if (app.key.contains(q)) shown.add(app);
-        mBtnClear.setVisibility(q.isEmpty() ? View.GONE : View.VISIBLE);
-        boolean empty = !q.isEmpty() && shown.isEmpty();
-        mTvEmpty.setVisibility(empty ? View.VISIBLE : View.GONE);
-        mGrid.setVisibility(empty ? View.GONE : View.VISIBLE);
-        adapter.notifyDataSetChanged();
+    private void launchApp(AppEntry e) {
+        if (e != null && onTarget() && !launchApp(this, getDisplay(), new ComponentName(e.pkg, e.cls))) {
+            Toast.makeText(this, "无法在外屏打开该应用", Toast.LENGTH_SHORT).show();
+        }
     }
-    private int dp(int px) { return Math.round(getResources().getDisplayMetrics().density * px); }
-    private static final class App {
-        final ComponentName name; final String label, key; final Drawable icon;
-        App(ComponentName n, String l, Drawable i, String k) { name=n; label=l; icon=i; key=k; }
+
+    private boolean onTarget() {
+        Display d = getDisplay(); return target > 0 && d != null && d.getDisplayId() == target && valid(this, d);
     }
-    private final class AppsAdapter extends BaseAdapter {
-        public int getCount() { return shown.size(); }
-        public App getItem(int i) { return shown.get(i); }
-        public long getItemId(int i) { return i; }
-        public View getView(int pos, View recycled, ViewGroup parent) {
-            LinearLayout card = recycled instanceof LinearLayout ? (LinearLayout)recycled : null;
-            if (card == null) {
+    @Override public void onDisplayAdded(int id) {}
+    @Override public void onDisplayChanged(int id) { if (id == target) checkOwnership(); }
+    @Override public void onDisplayRemoved(int id) { if (id == target) finish(); }
+
+    private class AppAdapter extends BaseAdapter {
+        @Override public int getCount() { return mApps.size(); }
+        @Override public Object getItem(int pos) { return mApps.get(pos); }
+        @Override public long getItemId(int pos) { return pos; }
+
+        @Override
+        public View getView(int pos, View convertView, ViewGroup parent) {
+            LinearLayout card;
+            ImageView iv;
+            TextView tv;
+            if (convertView instanceof LinearLayout) {
+                card = (LinearLayout) convertView;
+                iv = (ImageView) card.getChildAt(0);
+                tv = (TextView) card.getChildAt(1);
+            } else {
                 card = new LinearLayout(DesktopActivity.this);
                 card.setOrientation(LinearLayout.VERTICAL);
                 card.setGravity(Gravity.CENTER);
@@ -488,26 +681,37 @@ public final class DesktopActivity extends Activity implements DisplayManager.Di
                 sld.addState(new int[]{}, new ColorDrawable(Color.TRANSPARENT));
                 card.setBackground(sld);
 
-                ImageView iv = new ImageView(DesktopActivity.this);
+                iv = new ImageView(DesktopActivity.this);
                 iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 LinearLayout.LayoutParams ivLp = new LinearLayout.LayoutParams(dp(54), dp(54));
                 ivLp.bottomMargin = dp(6);
                 card.addView(iv, ivLp);
 
-                TextView tv = new TextView(DesktopActivity.this);
+                tv = new TextView(DesktopActivity.this);
                 tv.setTextColor(Color.WHITE);
                 tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
                 tv.setShadowLayer(dpF(4f), 0f, dpF(1.5f), 0xE6000000);
                 tv.setGravity(Gravity.CENTER);
                 tv.setMaxLines(2);
-                tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                tv.setEllipsize(TextUtils.TruncateAt.END);
                 card.addView(tv, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             }
-            App app = getItem(pos);
-            ((ImageView)card.getChildAt(0)).setImageDrawable(app.icon);
-            ((TextView)card.getChildAt(1)).setText(app.label);
+            AppEntry e = mApps.get(pos);
+            boolean compact = mCompactWindow;
+            int iconPx = dp(compact ? 40 : 54);
+            card.setPadding(dp(compact ? 4 : 6), dp(compact ? 5 : 8), dp(compact ? 4 : 6), dp(compact ? 5 : 8));
+            ViewGroup.LayoutParams curIvLp = iv.getLayoutParams();
+            if (curIvLp instanceof LinearLayout.LayoutParams && curIvLp.width != iconPx) {
+                curIvLp.width = iconPx;
+                curIvLp.height = iconPx;
+                ((LinearLayout.LayoutParams) curIvLp).bottomMargin = dp(compact ? 4 : 6);
+                iv.setLayoutParams(curIvLp);
+            }
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, compact ? 10.5f : 11.5f);
+            iv.setImageDrawable(e.icon);
+            tv.setText(e.label);
             return card;
         }
     }

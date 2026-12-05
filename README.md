@@ -2,6 +2,8 @@
 
 **一个 APK：LSPosed 模块 + 外屏桌面 + Dock。** 基于 [ExtBridge 官方 v3.5.6 源代码](https://github.com/duppjuzo/ExtBridge/tree/ee4eca4b793311d1f41e10fb0c38b0ba3155e369) 移植桌面与 Dock，并改编 [HyperDesktopUnlock v1.12.14](https://github.com/the-marox/HyperDesktopUnlock/tree/38cc39452f6b52da358f7b77c2e2a78e58c882fa) 的桌面解锁逻辑。项目和包名均独立：`io.mikudream.nativedesk`。不是另一个 ExtBridge 构建，不依赖它的守护进程，也不包含无头 DeX、虚拟显示器、ADB 激活或通用输入转发。Dock 的「返回」仅通过 SystemUI 给已确认的物理扩展屏发送固定 BACK 键，不向手机主屏注入。
 
+**本分支为 `0.2.0-alpha1` 重构实验**。官方 EXB 子模块固定到 v3.5.6 源码，重新接入原版启动器和 Dock 控制中心，窗口只挂到系统真实外屏。入口及验收以[本分支说明](docs/NATIVE_REBASE.md)为准；下方 0.1.x 内容描述旧版功能演进。
+
 ## 安装与使用
 
 1. 使用支持 DP Alt Mode 的 USB-C 设备、线缆和显示器；目标软件环境是小米系 HyperOS 4 / Android 17 (API 37)，已具备可用的 Root + LSPosed 环境。上游设备兼容性不等于本项目已通过实机验证。
