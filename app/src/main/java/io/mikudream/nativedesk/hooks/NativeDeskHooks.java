@@ -23,11 +23,13 @@ public final class NativeDeskHooks implements IXposedHookLoadPackage {
         if (!server && !ui) return;
         safe("desktop gates", () -> DesktopGates.install(lp, server));
         if (server) {
+            safe("external tasks", () -> DesktopQuery.installFocusGuard(lp));
             safe("mirror policy", () -> installPolicy(lp));
             safe("mirror settings guard", () -> guardReset(android.provider.Settings.Secure.class, true));
             safe("desktop settings guard", () -> guardReset(android.provider.Settings.Global.class, false));
         }
         if (ui) {
+            safe("external notification gesture", () -> ExternalShadeGesture.install(lp));
             safe("Computer button", () -> ComputerChoice.installDialog(lp));
             safe("Computer choice", () -> ComputerChoice.installChoice(lp));
             safe("desktop state query", () -> DesktopQuery.install(lp));

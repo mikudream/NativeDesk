@@ -15,7 +15,14 @@ import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
+import android.content.ComponentName;
+import android.os.Bundle;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.UUID;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
@@ -45,6 +52,116 @@ final class DesktopQuery {
         }
         if (!Boolean.TRUE.equals(XposedHelpers.callMethod(input, "injectInputEvent", down, WAIT_FOR_RESULT))) return false;
         return Boolean.TRUE.equals(XposedHelpers.callMethod(input, "injectInputEvent", up, WAIT_FOR_RESULT));
+    }
+
+    private static final String LIST = APP + ".LIST_EXTERNAL_TASKS", FOCUS = APP + ".FOCUS_EXTERNAL_TASK";
+    private static final int LIMIT = 32;
+
+    // Main-thread receiver, one bounded snapshot; handles are random, short-lived and one-shot.
+    // Weak references avoid pinning obsolete tasks, processes or display hierarchies in system_server.
+    private static final class Selection {
+        final WeakReference<Object> task, activity, display;
+        final int user, id, taskId;
+        final long until = SystemClock.elapsedRealtime() + 60_000;
+        Selection(Object t, Object a, Object d, int u, int i, int tid) {
+            task = new WeakReference<>(t); activity = new WeakReference<>(a); display = new WeakReference<>(d);
+            user = u; id = i; taskId = tid;
+        }
+    }
+
+    // A separate signature-protected receiver inside ATMS, not a hook on ordinary focus calls.
+    static void installFocusGuard(LoadPackageParam lp) {
+        Class<?> type = XposedHelpers.findClass("com.android.server.wm.ActivityTaskManagerService", lp.classLoader);
+        Method ready = XposedHelpers.findMethodExact(type, "onSystemReady");
+        NativeDeskHooks.hook(ready, new XC_MethodHook() {
+            boolean registered;
+            @Override protected void afterHookedMethod(MethodHookParam p) {
+                if (registered || p.hasThrowable()) return;
+                NativeDeskHooks.safe("register external task broker", () -> {
+                    Object atm = p.thisObject;
+                    Context system = (Context) XposedHelpers.getObjectField(atm, "mContext");
+                    IntentFilter filter = new IntentFilter(LIST); filter.addAction(FOCUS);
+                    Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
+                    XposedHelpers.callMethod(system, "registerReceiverAsUser", new TaskBroker(atm), all,
+                            filter, PERMISSION, null, Context.RECEIVER_EXPORTED);
+                    registered = true;
+                });
+            }
+        });
+    }
+
+    private static final class TaskBroker extends BroadcastReceiver {
+        final Object atm;
+        final HashMap<String,Selection> choices = new HashMap<>();
+        TaskBroker(Object atm) { this.atm = atm; }
+
+        @Override public void onReceive(Context c, Intent i) {
+            if (!isOrderedBroadcast()) return;
+            setResult(Activity.RESULT_CANCELED, null, null);
+            try {
+                boolean list = LIST.equals(i.getAction());
+                if ((!list && !FOCUS.equals(i.getAction())) || !"android".equals(i.getPackage())) return;
+                int id = i.getIntExtra("displayId", -1);
+                long age = SystemClock.elapsedRealtime() - i.getLongExtra("issued", -10_000);
+                if (id <= Display.DEFAULT_DISPLAY || age < 0 || age > 3500) return;
+                int user = (Integer) XposedHelpers.callMethod(this, "getSendingUserId");
+                if (user < 0 || user != (Integer) XposedHelpers.callStaticMethod(ActivityManager.class, "getCurrentUser")) return;
+                Context uc = (Context) XposedHelpers.callMethod(c, "createContextAsUser", XposedHelpers.callStaticMethod(UserHandle.class,"of",user), 0);
+                android.app.KeyguardManager keyguard = uc.getSystemService(android.app.KeyguardManager.class);
+                if (keyguard == null || keyguard.isDeviceLocked() || Settings.Secure.getInt(uc.getContentResolver(), "mirror_built_in_display", -1) != 0) return;
+                // getTasks may consult profile/permission services. Never enter those calls holding the WM lock.
+                List<?> running = list ? (List<?>) XposedHelpers.callMethod(atm, "getTasks", LIMIT, false, false, id) : null;
+                Object lock = XposedHelpers.getObjectField(atm, "mGlobalLock");
+                if (lock == null) return;
+                synchronized (lock) {
+                    Object root = XposedHelpers.getObjectField(atm, "mRootWindowContainer");
+                    if (user != XposedHelpers.getIntField(root, "mCurrentUser")) return;
+                    Object dc = XposedHelpers.callMethod(root, "getDisplayContent", id);
+                    if (dc == null) return;
+                    Object info = XposedHelpers.callMethod(dc, "getDisplayInfo");
+                    if (XposedHelpers.getIntField(info,"displayId") != id || XposedHelpers.getIntField(info,"type") != 2
+                            || XposedHelpers.getIntField(info,"state") != Display.STATE_ON
+                            || (XposedHelpers.getIntField(info,"flags") & (Display.FLAG_PRIVATE | Display.FLAG_PRESENTATION)) != Display.FLAG_PRESENTATION) return;
+                    int attached = XposedHelpers.getStaticIntField(root.getClass(), "MATCH_ATTACHED_TASK_ONLY");
+                    if (list) {
+                        choices.clear();
+                        ArrayList<String> handles = new ArrayList<>(), packages = new ArrayList<>();
+                        for (Object row : running) {
+                            if (handles.size() >= LIMIT) break;
+                            if (XposedHelpers.getIntField(row,"userId") != user || XposedHelpers.getIntField(row,"displayId") != id) continue;
+                            int tid = XposedHelpers.getIntField(row,"taskId");
+                            Object t = XposedHelpers.callMethod(root,"anyTaskForId",tid,attached);
+                            Object a = liveActivity(t,dc,user);
+                            if (a == null) continue;
+                            ComponentName component = (ComponentName) XposedHelpers.getObjectField(a,"mActivityComponent");
+                            if (component == null || APP.equals(component.getPackageName())) continue;
+                            String h = UUID.randomUUID().toString();
+                            choices.put(h,new Selection(t,a,dc,user,id,tid)); handles.add(h); packages.add(component.getPackageName());
+                        }
+                        Bundle out = new Bundle(); out.putStringArrayList("handles",handles); out.putStringArrayList("packages",packages);
+                        setResult(Activity.RESULT_OK,null,out);
+                    } else {
+                        Selection choice = choices.remove(i.getStringExtra("handle"));
+                        if (choice == null || choice.user != user || choice.id != id || choice.display.get() != dc
+                                || SystemClock.elapsedRealtime() >= choice.until) return;
+                        Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
+                        if (t == null || choice.task.get() != t) return;
+                        Object a = liveActivity(t,dc,user);
+                        if (a == null || choice.activity.get() != a || !Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"))) return;
+                        // Reentrant under the same global task/display lock. No launch, reparent, recents or fallback.
+                        XposedHelpers.callMethod(atm,"setFocusedTask",choice.taskId,a);
+                        // Acknowledges the scoped request, not completion of an asynchronous transition.
+                        setResultCode(Activity.RESULT_OK);
+                    }
+                }
+            } catch (Throwable unsupportedRom) { /* Missing permissions, fields or methods: no alternative task action. */ }
+        }
+        private static Object liveActivity(Object t, Object dc, int user) {
+            if (t == null || XposedHelpers.getIntField(t,"mUserId") != user || XposedHelpers.callMethod(t,"getDisplayContent") != dc
+                    || !Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isLeafTask")) || !Integer.valueOf(1).equals(XposedHelpers.callMethod(t,"getActivityType"))) return null;
+            Object a = XposedHelpers.callMethod(t,"topRunningActivityLocked");
+            return a != null && XposedHelpers.getIntField(a,"mUserId") == user && Boolean.TRUE.equals(XposedHelpers.callMethod(a,"attachedToProcess")) ? a : null;
+        }
     }
 
     static void install(LoadPackageParam lp) throws RuntimeException {

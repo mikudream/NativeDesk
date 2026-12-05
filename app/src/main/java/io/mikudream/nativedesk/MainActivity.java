@@ -36,6 +36,13 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
         label(column,"连接支持 DP 的 USB-C 显示器，在系统连接窗口选择「电脑」。桌面只在物理扩展屏打开，Dock 需要悬浮窗权限。",16);
         action(column,"设置 Dock 悬浮窗权限",() -> { try { startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName()))); } catch(RuntimeException e){ Toast.makeText(this,"请在系统设置中授予悬浮窗权限",Toast.LENGTH_LONG).show(); } });
         action(column,"允许 Dock 通知",() -> { if(checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},1); });
+        label(column,"外屏通知中心（可选）：仅显示当前用户的通知，不显示秘密通知、锁屏内容或私密正文。它不是手机的系统快捷设置面板。",15);
+        action(column,"管理通知使用权",()->{ try{ startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); }catch(RuntimeException unavailable){ Toast.makeText(this,"请在系统设置内搜索通知使用权",Toast.LENGTH_LONG).show(); }});
+        android.content.SharedPreferences dock=getSharedPreferences("dock",MODE_PRIVATE);
+        for(String[] opt:new String[][]{{"autohide","Dock 闲置 3 秒后收起（悬停或点按展开）"},{"notification_drag","鼠标从外屏状态栏左侧三分之一下拉，打开外屏通知"}}){
+            CheckBox box=new CheckBox(this); box.setText(opt[1]); box.setChecked(dock.getBoolean(opt[0],false));
+            box.setOnCheckedChangeListener((v,checked)->dock.edit().putBoolean(opt[0],checked).apply()); column.addView(box);
+        }
         status = label(column,"",16); screens = new LinearLayout(this); screens.setOrientation(LinearLayout.VERTICAL); column.addView(screens);
         action(column,"刷新显示状态",this::refresh);
     }
