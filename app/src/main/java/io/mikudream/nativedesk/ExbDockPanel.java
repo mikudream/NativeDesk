@@ -66,9 +66,6 @@ final class ExbDockPanel extends LinearLayout {
         LinearLayout actions=row(body);
         chip(actions,"运行任务",()->open.accept(DockService.Panel.TASKS));
         chip(actions,"声音与媒体",()->open.accept(DockService.Panel.MEDIA));
-        chip(actions,"通知",()->open.accept(DockService.Panel.NOTIFICATIONS));
-        chip(actions,"左右分屏",()->open.accept(DockService.Panel.SPLIT));
-        TextView note=label("分屏仅平铺此外屏已运行的窗口；输出和键鼠路由由系统管理。",11); note.setTextColor(0xffcbd5e1); body.addView(note);
         LinearLayout footer=new LinearLayout(ctx); footer.setGravity(Gravity.CENTER_VERTICAL); footer.setPadding(d(12),d(4),d(12),d(4)); footer.setBackgroundColor(0x38000000); addView(footer);
         batteryText=label("电池 —",12); footer.addView(batteryText,new LayoutParams(0,-2,1));
         chip(footer,"系统设置",()->settings(Settings.ACTION_SETTINGS)); chip(footer,"关闭",close);

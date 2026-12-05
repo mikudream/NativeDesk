@@ -55,12 +55,11 @@ final class DesktopQuery {
     }
 
     private static final String LIST = APP + ".LIST_EXTERNAL_TASKS", FOCUS = APP + ".FOCUS_EXTERNAL_TASK";
-    private static final String TILE = APP + ".TILE_EXTERNAL_PAIR", EXIT = APP + ".EXIT_EXTERNAL_PAIR";
     private static final int LIMIT = 32;
 
     // Main-thread receiver, one bounded snapshot; handles are random, short-lived and one-shot.
     // Weak references avoid pinning obsolete tasks, processes or display hierarchies in system_server.
-    static final class Selection {
+    private static final class Selection {
         final WeakReference<Object> task, activity, display;
         final int user, id, taskId;
         final long until = SystemClock.elapsedRealtime() + 60_000;
@@ -82,7 +81,6 @@ final class DesktopQuery {
                     Object atm = p.thisObject;
                     Context system = (Context) XposedHelpers.getObjectField(atm, "mContext");
                     IntentFilter filter = new IntentFilter(LIST); filter.addAction(FOCUS);
-                    filter.addAction(TILE); filter.addAction(EXIT);
                     Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
                     XposedHelpers.callMethod(system, "registerReceiverAsUser", new TaskBroker(atm), all,
                             filter, PERMISSION, null, Context.RECEIVER_EXPORTED);
@@ -95,8 +93,7 @@ final class DesktopQuery {
     private static final class TaskBroker extends BroadcastReceiver {
         final Object atm;
         final HashMap<String,Selection> panelChoices = new HashMap<>(), dockChoices = new HashMap<>();
-        final TiledPair pairs;
-        TaskBroker(Object atm) { this.atm = atm; pairs = new TiledPair(atm); }
+        TaskBroker(Object atm) { this.atm = atm; }
 
         @Override public void onReceive(Context c, Intent i) {
             if (!isOrderedBroadcast()) return;
@@ -106,8 +103,7 @@ final class DesktopQuery {
                 String client=i.getStringExtra("client");
                 if(client!=null && !"dock".equals(client))return;
                 HashMap<String,Selection> choices=client==null?panelChoices:dockChoices;
-                boolean tile = TILE.equals(i.getAction()), exit = EXIT.equals(i.getAction());
-                if ((!list && !tile && !exit && !FOCUS.equals(i.getAction())) || !"android".equals(i.getPackage())) return;
+                if ((!list && !FOCUS.equals(i.getAction())) || !"android".equals(i.getPackage())) return;
                 int id = i.getIntExtra("displayId", -1);
                 long age = SystemClock.elapsedRealtime() - i.getLongExtra("issued", -10_000);
                 if (id <= Display.DEFAULT_DISPLAY || age < 0 || age > 3500) return;
@@ -124,7 +120,11 @@ final class DesktopQuery {
                     Object root = XposedHelpers.getObjectField(atm, "mRootWindowContainer");
                     if (user != XposedHelpers.getIntField(root, "mCurrentUser")) return;
                     Object dc = XposedHelpers.callMethod(root, "getDisplayContent", id);
-                    if (!external(dc,id)) return;
+                    if (dc == null) return;
+                    Object info = XposedHelpers.callMethod(dc, "getDisplayInfo");
+                    if (XposedHelpers.getIntField(info,"displayId") != id || XposedHelpers.getIntField(info,"type") != 2
+                            || XposedHelpers.getIntField(info,"state") != Display.STATE_ON
+                            || (XposedHelpers.getIntField(info,"flags") & (Display.FLAG_PRIVATE | Display.FLAG_PRESENTATION)) != Display.FLAG_PRESENTATION) return;
                     int attached = XposedHelpers.getStaticIntField(root.getClass(), "MATCH_ATTACHED_TASK_ONLY");
                     if (list) {
                         choices.clear();
@@ -142,21 +142,15 @@ final class DesktopQuery {
                             choices.put(h,new Selection(t,a,dc,user,id,tid)); handles.add(h); packages.add(component.getPackageName());
                         }
                         Bundle out = new Bundle(); out.putStringArrayList("handles",handles); out.putStringArrayList("packages",packages);
-                        out.putBoolean("tiled",pairs.active(root,dc,user,id));
                         setResult(Activity.RESULT_OK,null,out);
-                    } else if (exit) {
-                        if (pairs.exit(root,dc,user,id)) setResultCode(Activity.RESULT_OK);
-                    } else if (tile) {
-                        Selection l = choices.remove(i.getStringExtra("leftHandle"));
-                        Selection r = choices.remove(i.getStringExtra("rightHandle"));
-                        if (l == null || r == null || l.taskId == r.taskId || !valid(l,root,dc,user,id,attached)
-                                || !valid(r,root,dc,user,id,attached)) return;
-                        try { pairs.begin(this,uc,root,dc,lock,l,r); }
-                        catch (Throwable unsupported) { pairs.logPreflightFailure(); }
                     } else {
                         Selection choice = choices.remove(i.getStringExtra("handle"));
-                        if (!valid(choice,root,dc,user,id,attached)) return;
-                        Object a = choice.activity.get();
+                        if (choice == null || choice.user != user || choice.id != id || choice.display.get() != dc
+                                || SystemClock.elapsedRealtime() >= choice.until) return;
+                        Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
+                        if (t == null || choice.task.get() != t) return;
+                        Object a = liveActivity(t,dc,user);
+                        if (a == null || choice.activity.get() != a || !Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"))) return;
                         // Reentrant under the same global task/display lock. No launch, reparent, recents or fallback.
                         XposedHelpers.callMethod(atm,"setFocusedTask",choice.taskId,a);
                         // Acknowledges the scoped request, not completion of an asynchronous transition.
@@ -165,29 +159,12 @@ final class DesktopQuery {
                 }
             } catch (Throwable unsupportedRom) { /* Missing permissions, fields or methods: no alternative task action. */ }
         }
-    }
-
-    static boolean external(Object dc,int id) {
-        if (dc == null || id <= Display.DEFAULT_DISPLAY) return false;
-        Object info = XposedHelpers.callMethod(dc,"getDisplayInfo");
-        return XposedHelpers.getIntField(info,"displayId") == id && XposedHelpers.getIntField(info,"type") == 2
-                && XposedHelpers.getIntField(info,"state") == Display.STATE_ON
-                && (XposedHelpers.getIntField(info,"flags") & (Display.FLAG_PRIVATE | Display.FLAG_PRESENTATION)) == Display.FLAG_PRESENTATION;
-    }
-
-    static boolean valid(Selection s,Object root,Object dc,int user,int id,int attached) {
-        if (s == null || s.user != user || s.id != id || s.display.get() != dc || SystemClock.elapsedRealtime() >= s.until) return false;
-        Object t = XposedHelpers.callMethod(root,"anyTaskForId",s.taskId,attached);
-        if (t == null || s.task.get() != t) return false;
-        Object a = liveActivity(t,dc,user);
-        return a != null && s.activity.get() == a && Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"));
-    }
-
-    static Object liveActivity(Object t, Object dc, int user) {
+        private static Object liveActivity(Object t, Object dc, int user) {
             if (t == null || XposedHelpers.getIntField(t,"mUserId") != user || XposedHelpers.callMethod(t,"getDisplayContent") != dc
                     || !Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isLeafTask")) || !Integer.valueOf(1).equals(XposedHelpers.callMethod(t,"getActivityType"))) return null;
             Object a = XposedHelpers.callMethod(t,"topRunningActivityLocked");
             return a != null && XposedHelpers.getIntField(a,"mUserId") == user && Boolean.TRUE.equals(XposedHelpers.callMethod(a,"attachedToProcess")) ? a : null;
+        }
     }
 
     static void install(LoadPackageParam lp) throws RuntimeException {

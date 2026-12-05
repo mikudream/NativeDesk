@@ -1,0 +1,155 @@
+package io.mikudream.nativedesk.hooks;
+
+import android.app.ActivityManager;
+import android.content.*;
+import android.database.ContentObserver;
+import android.hardware.display.DisplayManager;
+import android.os.*;
+import android.provider.Settings;
+import android.view.*;
+import java.lang.reflect.Method;
+import java.util.IdentityHashMap;
+import de.robv.android.xposed.*;
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+
+/** Overrides the host visibility reported during traversal, never the ROM's View visibility.
+ * No icon clipping, gesture interception, immersive flag or server-side inset policy override. */
+final class ExternalStatusBar implements DisplayManager.DisplayListener {
+    private static final String APP = "io.mikudream.nativedesk", UI = "com.android.systemui";
+    private static final String SESSION = APP + ".STATUS_BAR_SESSION", MIRROR = "mirror_built_in_display";
+    private static final long LEASE_MS = 8000;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    // Main thread only. Key is the exact ViewRootImpl, not a display-wide visibility override.
+    private final IdentityHashMap<Object, View> bars = new IdentityHashMap<>();
+    private final Runnable expire = this::release;
+    private DisplayManager displays;
+    private Context userContext;
+    private int user = -1, display = -1;
+    private String physicalId;
+    private long expires;
+
+    static void install(LoadPackageParam lp) {
+        if (!UI.equals(lp.packageName) || !UI.equals(lp.processName)) return;
+        try {
+            Class<?> app = XposedHelpers.findClass(lp.appInfo.className, lp.classLoader);
+            Class<?> bar = XposedHelpers.findClass("com.android.systemui.statusbar.window.StatusBarWindowView", lp.classLoader);
+            Class<?> host = XposedHelpers.findClass("android.view.ViewRootImpl", lp.classLoader);
+            Method attach = bar.getDeclaredMethod("onAttachedToWindow"), detach = bar.getDeclaredMethod("onDetachedFromWindow");
+            Method visibility = host.getDeclaredMethod("getHostVisibility"), traverse = host.getDeclaredMethod("performTraversals", long.class);
+            if (visibility.getReturnType() != int.class || host.getDeclaredMethod("scheduleTraversals").getReturnType() != void.class
+                    || View.class.getDeclaredMethod("getViewRootImpl").getReturnType() != host) return;
+            // getHostVisibility is small enough for ART to inline in the ROM's performTraversals.
+            // A legacy bridge without caller deoptimization is not a supported target.
+            Object deoptimized = XposedHelpers.callStaticMethod(XposedBridge.class, "deoptimizeMethod", traverse);
+            if (Boolean.FALSE.equals(deoptimized)) return;
+            ExternalStatusBar state = new ExternalStatusBar();
+            if (!NativeDeskHooks.hook(detach, new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam p) { state.bars.values().remove((View)p.thisObject); }
+            }) || !NativeDeskHooks.hook(attach, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (!p.hasThrowable()) NativeDeskHooks.safe("external status window attach", () -> state.attach((View)p.thisObject));
+                }
+            }) || !NativeDeskHooks.hook(visibility, new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (p.hasThrowable() || state.display < 1 || Looper.myLooper() != state.main.getLooper()) return;
+                    View root = state.bars.get(p.thisObject);
+                    if (root != null && state.owns(root)) p.setResult(View.GONE);
+                }
+            })) return;
+            NativeDeskHooks.hook(app.getMethod("onCreate"), new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam p) {
+                    if (!p.hasThrowable() && app.isInstance(p.thisObject)) NativeDeskHooks.safe("external status window session", () -> state.register((Context)p.thisObject));
+                }
+            });
+        } catch (Throwable unavailable) { NativeDeskHooks.log("external status window unavailable: " + unavailable); }
+    }
+
+    private static boolean statusWindow(View v) {
+        return v.isAttachedToWindow() && v == v.getRootView() && v.getLayoutParams() instanceof WindowManager.LayoutParams lp
+                && lp.type == WindowManager.LayoutParams.TYPE_STATUS_BAR && UI.equals(v.getContext().getPackageName());
+    }
+    private static String physical(Display d) {
+        if (d == null || !d.isValid() || d.getDisplayId() <= Display.DEFAULT_DISPLAY || d.getState() != Display.STATE_ON
+                || (d.getFlags() & (Display.FLAG_PRIVATE | Display.FLAG_PRESENTATION)) != Display.FLAG_PRESENTATION
+                || !Integer.valueOf(2).equals(XposedHelpers.callMethod(d, "getType"))) return null;
+        Object id = XposedHelpers.callMethod(d, "getUniqueId"); // Physical local adapter; reject wifi, overlay and virtual.
+        return id instanceof String s && s.startsWith("local:") ? s : null;
+    }
+    private void attach(View v) {
+        if (!statusWindow(v) || v.getDisplay() == null || v.getDisplay().getDisplayId() <= 0) return;
+        Object host = XposedHelpers.callMethod(v, "getViewRootImpl");
+        if (host == null || XposedHelpers.callMethod(host, "getView") != v) return;
+        bars.put(host, v);
+        // First traversal may already have sampled visibility before dispatching onAttachedToWindow.
+        if (v.getDisplay().getDisplayId() == display) main.post(() -> { if (bars.get(host) == v) schedule(host, v); });
+    }
+    private static int currentUser() { return (Integer)XposedHelpers.callStaticMethod(ActivityManager.class, "getCurrentUser"); }
+    private boolean valid() {
+        try {
+            return display > 0 && SystemClock.elapsedRealtime() < expires && user == currentUser()
+                    && physicalId.equals(physical(displays.getDisplay(display)))
+                    && Settings.Secure.getInt(userContext.getContentResolver(), MIRROR, -1) == 0;
+        } catch (Throwable unavailable) { return false; }
+    }
+    private boolean owns(View v) {
+        try {
+            Display d = v.getDisplay();
+            return statusWindow(v) && d != null && d.getDisplayId() == display && physicalId.equals(physical(d)) && valid();
+        } catch (Throwable unavailable) { return false; }
+    }
+    private static void schedule(Object host, View view) {
+        try { XposedHelpers.callMethod(host, "scheduleTraversals"); }
+        catch (Throwable unavailable) { view.requestLayout(); view.invalidate(); }
+    }
+    private void redraw(int id) {
+        if (id <= 0) return;
+        bars.forEach((host, v) -> { Display d = v.getDisplay(); if (d != null && d.getDisplayId() == id) schedule(host, v); });
+    }
+    private void release() {
+        int previous = display;
+        main.removeCallbacks(expire);
+        display = user = -1; physicalId = null; expires = 0; userContext = null;
+        // Next WM relayout samples the *current* unmodified ROM result, even if ROM hid the
+        // window while we held the lease. Never restore a snapshot or force VISIBLE.
+        redraw(previous);
+    }
+    @Override public void onDisplayRemoved(int id) { if (display == id) release(); }
+    @Override public void onDisplayAdded(int id) { if (display == id) release(); }
+    @Override public void onDisplayChanged(int id) { if (display == id && !valid()) release(); }
+
+    private void register(Context context) {
+        displays = context.getSystemService(DisplayManager.class);
+        displays.registerDisplayListener(this, main);
+        // Both observers are registered before accepting any leases, so failure leaves SystemUI untouched.
+        XposedHelpers.callMethod(context.getContentResolver(), "registerContentObserver", Settings.Secure.getUriFor(MIRROR), false,
+                new ContentObserver(main) { @Override public void onChange(boolean self) { if (display > 0 && !valid()) release(); } }, -1);
+        Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
+        IntentFilter lifecycle = new IntentFilter("android.intent.action.USER_SWITCHED");
+        lifecycle.addAction(Intent.ACTION_SCREEN_OFF);
+        XposedHelpers.callMethod(context, "registerReceiverAsUser", new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) { release(); }
+        }, all, lifecycle, null, main, Context.RECEIVER_NOT_EXPORTED);
+        XposedHelpers.callMethod(context, "registerReceiverAsUser", new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) {
+                try {
+                    if (i == null || !SESSION.equals(i.getAction()) || !UI.equals(i.getPackage())) return;
+                    int sender = (Integer)XposedHelpers.callMethod(this, "getSendingUserId");
+                    if (sender < 0 || sender != currentUser()) return;
+                    int id = i.getIntExtra("displayId", -1);
+                    if (id <= 0) return;
+                    if (!i.getBooleanExtra("hideStatusBar", false)) { if (display == id && user == sender) release(); return; }
+                    String identity = physical(displays.getDisplay(id));
+                    UserHandle handle = (UserHandle)XposedHelpers.callStaticMethod(UserHandle.class, "of", sender);
+                    Context uc = (Context)XposedHelpers.callMethod(c, "createContextAsUser", handle, 0);
+                    if (identity == null || Settings.Secure.getInt(uc.getContentResolver(), MIRROR, -1) != 0) { release(); return; }
+                    boolean changed = id != display || sender != user || !identity.equals(physicalId) || SystemClock.elapsedRealtime() >= expires;
+                    if (changed) release();
+                    user = sender; display = id; physicalId = identity; userContext = uc;
+                    expires = SystemClock.elapsedRealtime() + LEASE_MS;
+                    main.removeCallbacks(expire); main.postDelayed(expire, LEASE_MS);
+                    if (changed) redraw(id);
+                } catch (Throwable unavailable) { release(); }
+            }
+        }, all, new IntentFilter(SESSION), APP + ".permission.QUERY_DESKTOP", main, Context.RECEIVER_EXPORTED);
+    }
+}
