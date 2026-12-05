@@ -125,6 +125,11 @@ final class TiledPair {
         Object oem = getObjectField(atm,"mMiuiFreeFormManagerService");
         require(oem != null && "com.android.server.wm.MiuiFreeFormManagerService".equals(oem.getClass().getName()));
         XposedHelpers.findMethodExact(oem.getClass(),"getMiuiFreeFormActivityStackForMiuiFB",int.class);
+        // myron: DisplayContent.ensureActivitiesVisible(ActivityRecord, boolean). Resolve the
+        // exact signature before writes: a bare null in XposedHelpers.callMethod picks the
+        // overload taking a null Class<?>[] instead of passing a null ActivityRecord.
+        Class<?> activityRecord = XposedHelpers.findClass("com.android.server.wm.ActivityRecord", dc.getClass().getClassLoader());
+        java.lang.reflect.Method ensureVisible = XposedHelpers.findMethodExact(dc.getClass(),"ensureActivitiesVisible",activityRecord,boolean.class);
         Session p = new Session(root,dc,l,r); // both original snapshots before either mode write
         BroadcastReceiver.PendingResult result = receiver.goAsync();
         sessions.put(l.id,p);
@@ -169,7 +174,8 @@ final class TiledPair {
                                 phase="resume slot " + j;
                                 callMethod(t,"resumeTopActivityUncheckedLocked");
                             }
-                            callMethod(dc,"ensureActivitiesVisible",null,true);
+                            phase="recompute external visibility";
+                            ensureVisible.invoke(dc,new Object[]{null,Boolean.TRUE});
                             positioned = true; phase="await visibility"; require(handler.postDelayed(this,200)); return;
                         }
                         for (int j=0;j<2;j++) {
@@ -181,7 +187,7 @@ final class TiledPair {
                             if (!flag(t,"isVisibleRequested") || !flag(slot.s.activity.get(),"isVisibleRequested")) {
                                 // Reconcile only this DisplayContent. Never force a visibility flag or
                                 // declare success for an occluded task. Bound retries before rollback.
-                                callMethod(dc,"ensureActivitiesVisible",null,true);
+                                ensureVisible.invoke(dc,new Object[]{null,Boolean.TRUE});
                                 require(handler.postDelayed(this,160)); return;
                             }
                         }
