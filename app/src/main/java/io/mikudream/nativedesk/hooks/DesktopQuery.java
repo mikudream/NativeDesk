@@ -55,6 +55,7 @@ final class DesktopQuery {
     }
 
     private static final String LIST = APP + ".LIST_EXTERNAL_TASKS", FOCUS = APP + ".FOCUS_EXTERNAL_TASK";
+    private static final String CLOSE = APP + ".CLOSE_EXTERNAL_TASK";
     private static final int LIMIT = 32;
 
     // Main-thread receiver, one bounded snapshot; handles are random, short-lived and one-shot.
@@ -80,7 +81,7 @@ final class DesktopQuery {
                 NativeDeskHooks.safe("register external task broker", () -> {
                     Object atm = p.thisObject;
                     Context system = (Context) XposedHelpers.getObjectField(atm, "mContext");
-                    IntentFilter filter = new IntentFilter(LIST); filter.addAction(FOCUS);
+                    IntentFilter filter = new IntentFilter(LIST); filter.addAction(FOCUS); filter.addAction(CLOSE);
                     Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
                     XposedHelpers.callMethod(system, "registerReceiverAsUser", new TaskBroker(atm), all,
                             filter, PERMISSION, null, Context.RECEIVER_EXPORTED);
@@ -103,7 +104,8 @@ final class DesktopQuery {
                 String client=i.getStringExtra("client");
                 if(client!=null && !"dock".equals(client))return;
                 HashMap<String,Selection> choices=client==null?panelChoices:dockChoices;
-                if ((!list && !FOCUS.equals(i.getAction())) || !"android".equals(i.getPackage())) return;
+                boolean close = CLOSE.equals(i.getAction());
+                if ((!list && !close && !FOCUS.equals(i.getAction())) || !"android".equals(i.getPackage())) return;
                 int id = i.getIntExtra("displayId", -1);
                 long age = SystemClock.elapsedRealtime() - i.getLongExtra("issued", -10_000);
                 if (id <= Display.DEFAULT_DISPLAY || age < 0 || age > 3500) return;
@@ -150,7 +152,12 @@ final class DesktopQuery {
                         Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
                         if (t == null || choice.task.get() != t) return;
                         Object a = liveActivity(t,dc,user);
-                        if (a == null || choice.activity.get() != a || !Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"))) return;
+                        if (a == null || choice.activity.get() != a) return;
+                        if (close) {
+                            if (closeSelected(root, attached, choice.taskId, t, dc, user)) setResultCode(Activity.RESULT_OK);
+                            return;
+                        }
+                        if (!Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"))) return;
                         // Reentrant under the same global task/display lock. No launch, reparent, recents or fallback.
                         XposedHelpers.callMethod(atm,"setFocusedTask",choice.taskId,a);
                         // Acknowledges the scoped request, not completion of an asynchronous transition.
@@ -159,6 +166,30 @@ final class DesktopQuery {
                 }
             } catch (Throwable unsupportedRom) { /* Missing permissions, fields or methods: no alternative task action. */ }
         }
+        // Called only while holding mGlobalLock, after revalidating the one-shot LIST selection.
+        private boolean closeSelected(Object root, int attached, int tid, Object t, Object dc, int user) throws Exception {
+            Object lockTasks = XposedHelpers.callMethod(atm, "getLockTaskController");
+            if (!Boolean.FALSE.equals(XposedHelpers.callMethod(lockTasks, "isTaskLocked", t))
+                    || XposedHelpers.getBooleanField(t, "mInRemoveTask")
+                    || XposedHelpers.getBooleanField(t, "mKillProcessesOnDestroyed")) return false;
+            // Removing a task finishes its entire activity stack, not just the selected top activity.
+            java.util.function.Predicate<Object> outOfScope = r -> XposedHelpers.getIntField(r, "mUserId") != user
+                    || XposedHelpers.callMethod(r, "getTask") != t || XposedHelpers.callMethod(r, "getDisplayContent") != dc;
+            if (XposedHelpers.callMethod(t, "getActivity", outOfScope) != null) return false;
+
+            ClassLoader loader = atm.getClass().getClassLoader();
+            Class<?> supervisorType = XposedHelpers.findClass("com.android.server.wm.ActivityTaskSupervisor", loader);
+            Class<?> taskType = XposedHelpers.findClass("com.android.server.wm.Task", loader);
+            Method remove = XposedHelpers.findMethodExact(supervisorType, "removeTask", taskType, boolean.class, boolean.class, String.class);
+            if (remove.getReturnType() != void.class) return false;
+            Object supervisor = XposedHelpers.getObjectField(atm, "mTaskSupervisor");
+            // myron services.jar: killProcess=false, removeFromRecents=true (only this Task).
+            remove.invoke(supervisor, t, false, true, "NativeDesk-close-external-task");
+            // A deferred transition is not proof of removal. Never issue another mutation to finish it.
+            return XposedHelpers.callMethod(root, "anyTaskForId", tid, attached) == null
+                    && XposedHelpers.callMethod(t, "getParent") == null;
+        }
+
         private static Object liveActivity(Object t, Object dc, int user) {
             if (t == null || XposedHelpers.getIntField(t,"mUserId") != user || XposedHelpers.callMethod(t,"getDisplayContent") != dc
                     || !Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isLeafTask")) || !Integer.valueOf(1).equals(XposedHelpers.callMethod(t,"getActivityType"))) return null;

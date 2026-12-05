@@ -30,8 +30,7 @@ final class NativeDesktopBackend {
                 ActivityInfo ai=match.activityInfo;
                 if(ai==null || !ai.exported || !ai.enabled || !component.equals(new ComponentName(ai.packageName,ai.name)))continue;
                 app.setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (!start(context,target,app)) return false;
-                DockService.remember(context,component); return true;
+                return start(context,target,app);
             }
         } catch(RuntimeException unavailable) { /* app removed, output detached or OS policy rejected */ }
         return false;

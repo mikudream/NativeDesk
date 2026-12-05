@@ -28,7 +28,7 @@ public final class HandsetPanelControl {
     private final int preferredDisplay;
     private final Handler main = new Handler(Looper.getMainLooper());
     private boolean active, busy;
-    private int generation;
+    private int generation, renewal;
     private State state;
     private String status = "手机屏幕状态未确认";
     private boolean clicked;
@@ -86,6 +86,7 @@ public final class HandsetPanelControl {
     private void invalidateState(int id) {
         if (!active || (id != Display.DEFAULT_DISPLAY && preferredDisplay > 0 && id != preferredDisplay)) return;
         // Display callbacks only invalidate the snapshot. They must not trigger broker queries.
+        ++renewal;
         state = null;
         status = "手机屏幕状态已变化，点按确认";
         if (!busy) render();
@@ -95,8 +96,12 @@ public final class HandsetPanelControl {
         button.setEnabled(active && !busy);
         String action = "息屏/点亮手机屏幕", shortAction = "手机屏幕";
         if (state != null) {
-            if (state.owned) { action = "解除手机息屏控制"; shortAction = "解除息屏"; }
-            else if (state.panelState == Display.STATE_ON) { action = "息屏手机屏幕"; shortAction = "手机息屏"; }
+            if (state.owned) {
+                action = "解除手机息屏控制";
+                if (state.panelState == Display.STATE_OFF) shortAction = "亮屏";
+                else if (compact) action = "手机屏幕状态待确认";
+            }
+            else if (state.panelState == Display.STATE_ON) { action = "息屏手机屏幕"; shortAction = "息屏"; }
             else action = "手机未处于点亮状态";
             String actual = state.panelState == Display.STATE_ON ? "手机屏幕已点亮"
                     : state.panelState == Display.STATE_OFF ? "手机屏幕已息屏" : "手机屏幕未处于正常点亮状态";
@@ -136,6 +141,11 @@ public final class HandsetPanelControl {
             if (!actual.owned && actual.panelState != Display.STATE_ON) {
                 finish();
                 toast("手机已由系统息屏，请通过手机正常点亮并解锁。系统自动锁定仍然生效。");
+                return;
+            }
+            if (compact && actual.owned && actual.panelState != Display.STATE_OFF) {
+                finish();
+                toast("尚未确认手机屏幕息屏，请稍后再试");
                 return;
             }
             String operation = actual.owned ? "RESET" : "SET";
@@ -206,19 +216,12 @@ public final class HandsetPanelControl {
                 @Override public void onReceive(Context context, Intent ignored) {
                     if (!current(ticket)) return;
                     Bundle result = getResultExtras(false);
-                    if (getResultCode() != Activity.RESULT_OK || result == null
-                            || !result.getBoolean("success", false)
-                            || result.getInt("displayId", -1) != id
-                            || result.getInt("targetDisplayId", -1) != Display.DEFAULT_DISPLAY
-                            || !result.containsKey("owned") || !result.containsKey("panelState")) {
+                    State value = brokerState(getResultCode(), result, id);
+                    if (value == null) {
                         String error = result == null ? null : result.getString("error");
                         fail(errorMessage(error), clicked);
                         return;
                     }
-                    State value = new State();
-                    value.displayId = id;
-                    value.owned = result.getBoolean("owned");
-                    value.panelState = result.getInt("panelState", Display.STATE_UNKNOWN);
                     if (value.panelState == Display.STATE_UNKNOWN) {
                         fail("无法确认手机屏幕实际状态，请重试", clicked);
                         return;
@@ -256,12 +259,40 @@ public final class HandsetPanelControl {
 
     /** DockService calls only while it owns a freshly confirmed physical extended session.
      * RENEW only refreshes session presence and never requests panel power. */
-    public static void renew(Context context, int displayId) {
-        if (displayId <= Display.DEFAULT_DISPLAY) return;
+    void renew() {
+        if (!active || !compact || preferredDisplay <= Display.DEFAULT_DISPLAY) return;
+        // Maintain the lease even during clicks, but never let a heartbeat overwrite their result.
+        final int ticket = ++renewal, clickGeneration = generation;
+        final boolean canRender = !busy;
         try {
-            context.sendOrderedBroadcast(intent("RENEW", displayId), null, identityOptions(), new BroadcastReceiver() {
-                @Override public void onReceive(Context c, Intent i) { /* Broker alone owns lease state. */ }
-            }, new Handler(Looper.getMainLooper()), Activity.RESULT_CANCELED, null, null);
-        } catch (RuntimeException unavailable) { /* Lease expires and the broker releases its token. */ }
+            context.sendOrderedBroadcast(intent("RENEW", preferredDisplay), null, identityOptions(), new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent ignored) {
+                    if (canRender && ticket == renewal && generation == clickGeneration && active && !busy
+                            && button.isAttachedToWindow()) {
+                        showRenewal(brokerState(getResultCode(), getResultExtras(false), preferredDisplay));
+                    }
+                }
+            }, main, Activity.RESULT_CANCELED, null, null);
+        } catch (RuntimeException unavailable) {
+            if (canRender) showRenewal(null);
+        }
+    }
+
+    private void showRenewal(State snapshot) {
+        state = snapshot != null && snapshot.panelState != Display.STATE_UNKNOWN ? snapshot : null;
+        if (state == null) status = "手机屏幕状态未确认";
+        render();
+    }
+
+    private static State brokerState(int code, Bundle result, int id) {
+        if (code != Activity.RESULT_OK || result == null || !result.getBoolean("success", false)
+                || result.getInt("displayId", -1) != id
+                || result.getInt("targetDisplayId", -1) != Display.DEFAULT_DISPLAY
+                || !result.containsKey("owned") || !result.containsKey("panelState")) return null;
+        State value = new State();
+        value.displayId = id;
+        value.owned = result.getBoolean("owned");
+        value.panelState = result.getInt("panelState", Display.STATE_UNKNOWN);
+        return value;
     }
 }

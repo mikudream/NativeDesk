@@ -5,12 +5,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.ActivityInfo;
-import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
@@ -19,7 +16,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
-import android.text.TextUtils;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
@@ -29,11 +25,10 @@ import android.util.TypedValue;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import java.util.LinkedHashSet;
 
 /** Only a small user-authorized app shortcut strip on a confirmed external desktop. */
 public final class DockService extends Service implements DisplayManager.DisplayListener, SharedPreferences.OnSharedPreferenceChangeListener {
-    private static final String STORE="dock", RECENT="recent", DISPLAY="physical_display", STOP="io.mikudream.nativedesk.STOP_DOCK", CHANNEL="external_dock";
+    private static final String STORE="dock", DISPLAY="physical_display", STOP="io.mikudream.nativedesk.STOP_DOCK", CHANNEL="external_dock";
     private static final int NOTIFICATION=1;
     private final Handler main=new Handler(Looper.getMainLooper());
     private int id=-1, generation;
@@ -42,7 +37,7 @@ public final class DockService extends Service implements DisplayManager.Display
     private LinearLayout strip;
     private android.widget.HorizontalScrollView dockWindow;
     private DisplayManager dm;
-    private String mountedKey;
+    private boolean mounted;
     private View panel;
     private Panel panelType;
     private DockStatusTray tray;
@@ -52,6 +47,7 @@ public final class DockService extends Service implements DisplayManager.Display
     static final String HIDE_STATUS_BAR="hide_external_status_bar";
     static SharedPreferences dockPreferences(Context ctx) {
         SharedPreferences prefs=ctx.getSharedPreferences(STORE,MODE_PRIVATE);
+        if(prefs.contains("recent")) prefs.edit().remove("recent").apply();
         String previous="hide_external_icons";
         if(prefs.contains(previous)) {
             SharedPreferences.Editor edit=prefs.edit();
@@ -61,7 +57,7 @@ public final class DockService extends Service implements DisplayManager.Display
         return prefs;
     }
     private void statusBarSession(boolean hide) {
-        if(id<=Display.DEFAULT_DISPLAY || mountedKey==null)return;
+        if(id<=Display.DEFAULT_DISPLAY || !mounted)return;
         // SystemUI's dynamically registered receiver requires QUERY_DESKTOP from the sender.
         sendBroadcast(new Intent("io.mikudream.nativedesk.STATUS_BAR_SESSION").setPackage("com.android.systemui")
                 .putExtra("displayId",id).putExtra("hideStatusBar",hide));
@@ -84,12 +80,6 @@ public final class DockService extends Service implements DisplayManager.Display
         try { ctx.startForegroundService(new Intent(ctx, DockService.class).putExtra(DISPLAY, displayId)); }
         catch (RuntimeException ignored) { /* app drawer still works without an overlay */ }
     }
-    static void remember(Context ctx, ComponentName name) {
-        SharedPreferences prefs=ctx.getSharedPreferences(STORE, MODE_PRIVATE);
-        LinkedHashSet<String> recent=new LinkedHashSet<>(); recent.add(name.flattenToString());
-        for (String entry : prefs.getString(RECENT, "").split("\n")) if (!entry.isEmpty() && recent.size()<4) recent.add(entry);
-        prefs.edit().putString(RECENT, TextUtils.join("\n", recent)).apply();
-    }
     @Override public void onCreate() {
         super.onCreate(); dm=getSystemService(DisplayManager.class);
         dm.registerDisplayListener(this, main);
@@ -103,7 +93,7 @@ public final class DockService extends Service implements DisplayManager.Display
         try {
             PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,DockService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
             Notification note=new Notification.Builder(this,CHANNEL).setSmallIcon(android.R.drawable.ic_menu_view)
-                    .setContentTitle("NativeDesk · 外屏 Dock").setContentText("应用快捷方式显示在 Display #"+next)
+                    .setContentTitle("NativeDesk · 外屏 Dock").setContentText("外屏任务显示在 Display #"+next)
                     .setOngoing(true).setOnlyAlertOnce(true).addAction(new Notification.Action.Builder(null,"关闭 Dock",stop).build()).build();
             startForeground(NOTIFICATION,note);
         } catch (RuntimeException denied) { stopDock(); return START_NOT_STICKY; }
@@ -127,7 +117,7 @@ public final class DockService extends Service implements DisplayManager.Display
                 statusBarSession(dockPreferences(this).getBoolean(HIDE_STATUS_BAR,true));
                 // A heartbeat can only maintain a user-requested physical panel override.
                 // Stopping the Dock never creates an override or wakes/unlocks a device.
-                HandsetPanelControl.renew(this,id);
+                handset.renew();
                 main.removeCallbacks(audit); main.postDelayed(audit,3000);
             }
         });
@@ -136,9 +126,7 @@ public final class DockService extends Service implements DisplayManager.Display
     private boolean refresh() {
         Display d=target();
         if (!DesktopActivity.valid(this,d) || !Settings.canDrawOverlays(this)) { stopDock(); return false; }
-        String recent=getSharedPreferences(STORE,MODE_PRIVATE).getString(RECENT,"");
-        String key=id+":"+recent;
-        if (key.equals(mountedKey) && strip!=null && strip.isAttachedToWindow()) return true;
+        if (mounted && strip!=null && strip.isAttachedToWindow()) return true;
         detach();
         try {
             Context ctx=createDisplayContext(d).createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,null);
@@ -160,7 +148,7 @@ public final class DockService extends Service implements DisplayManager.Display
             dockBg.setStroke(1, HyperUi.DOCK_STROKE);
             strip.setBackground(dockBg);
             // ee4eca4 buildDockOverlay: home/back, native window controls, tasks, tray.
-            shortcut(strip,ctx,"桌面",null);
+            addHome(ctx);
             addBack(ctx);
             TextView apps=makeDockBtn(ctx,"应用",0x22FFFFFF,Color.WHITE);
             HyperUi.setStartIcon(apps,HyperUi.ICON_SEARCH,Color.WHITE,13,4);
@@ -178,13 +166,8 @@ public final class DockService extends Service implements DisplayManager.Display
                 }
             };
             taskViewport.setHorizontalScrollBarEnabled(false);
-            LinearLayout tasks=new LinearLayout(ctx); tasks.setGravity(Gravity.CENTER_VERTICAL);
-            tasks.addView(new DockRunningApps(ctx,d)); taskViewport.addView(tasks); strip.addView(taskViewport);
-            for (String entry:recent.split("\n")) {
-                ComponentName c=ComponentName.unflattenFromString(entry); if(c==null) continue;
-                try { ActivityInfo a=ctx.getPackageManager().getActivityInfo(c,0); if(a.enabled && a.exported) shortcut(tasks,ctx,a.loadLabel(ctx.getPackageManager()),c); }
-                catch(PackageManager.NameNotFoundException removed) { /* stale shortcut */ }
-            }
+            taskViewport.addView(new DockRunningApps(ctx,d),WindowManager.LayoutParams.WRAP_CONTENT,WindowManager.LayoutParams.WRAP_CONTENT);
+            strip.addView(taskViewport);
             divider(ctx);
             tray=new DockStatusTray(ctx); tray.setContentDescription("手机状态，打开或关闭控制中心"); tray.setFocusable(true);
             tray.setOnTouchListener((v,e)->{
@@ -203,7 +186,7 @@ public final class DockService extends Service implements DisplayManager.Display
             lp.setTitle("NativeDesk shortcuts");
             // Keep every control reachable even on narrow external screens with many tasks.
             dockWindow=new android.widget.HorizontalScrollView(ctx); dockWindow.setHorizontalScrollBarEnabled(false);
-            dockWindow.addView(strip); wm.addView(dockWindow,lp); mountedKey=key;
+            dockWindow.addView(strip); wm.addView(dockWindow,lp); mounted=true;
             handset.start();
             return true;
         } catch (RuntimeException rejectedOrRemoved) { stopDock(); return false; }
@@ -213,22 +196,16 @@ public final class DockService extends Service implements DisplayManager.Display
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(ctx,1),dp(ctx,20));
         lp.setMargins(dp(ctx,4),0,dp(ctx,4),0); strip.addView(bar,lp);
     }
-    private void shortcut(LinearLayout group,Context ctx,CharSequence text,ComponentName component) {
-        TextView b = makeDockBtn(ctx, text.toString(), component == null ? 0x2AFFFFFF : 0x22FFFFFF, Color.WHITE);
-        b.setMaxEms(8); b.setEllipsize(TextUtils.TruncateAt.END);
-        if (component == null) HyperUi.setStartIcon(b, HyperUi.ICON_APPS, Color.WHITE, 12.5f, 4f);
-        else try {
-            android.graphics.drawable.Drawable icon = ctx.getPackageManager().getActivityIcon(component);
-            int size = dp(ctx,19); icon.setBounds(0,0,size,size);
-            b.setCompoundDrawablesRelative(icon,null,null,null); b.setCompoundDrawablePadding(dp(ctx,4));
-        } catch (PackageManager.NameNotFoundException ignored) {}
+    private void addHome(Context ctx) {
+        TextView b=makeDockBtn(ctx,"桌面",0x2AFFFFFF,Color.WHITE);
+        HyperUi.setStartIcon(b, HyperUi.ICON_APPS, Color.WHITE, 12.5f, 4f);
         attachTactilePress(b, 0.90f);
         b.setOnClickListener(v->{
             Display d=target(); if (!DesktopActivity.valid(this,d)) { stopDock(); return; }
             closePanel();
-            boolean opened=component==null ? DesktopActivity.open(ctx,d) : DesktopActivity.launchApp(ctx,d,component);
+            boolean opened=DesktopActivity.open(ctx,d);
             if (!opened) android.widget.Toast.makeText(ctx,"无法在外屏启动",android.widget.Toast.LENGTH_SHORT).show();
-        }); group.addView(b);
+        }); strip.addView(b);
     }
     private void addBack(Context ctx) {
         TextView b=makeDockBtn(ctx,"返回",0x22FFFFFF,Color.WHITE);
@@ -323,12 +300,12 @@ public final class DockService extends Service implements DisplayManager.Display
         } catch(RuntimeException unavailable){closePanel();}
     }
     private void closePanel(){main.removeCallbacks(dismissControl); panelType=null; if(tray!=null)tray.setBackgroundTintList(null); View old=panel; panel=null; if(old!=null && wm!=null)try{wm.removeViewImmediate(old);}catch(RuntimeException ignored){} scheduleCollapse();}
-    private void detach() { if(handset!=null){handset.stop(); handset=null;} statusBarSession(false); closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mountedKey=null; }
+    private void detach() { if(handset!=null){handset.stop(); handset=null;} statusBarSession(false); closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mounted=false; }
     private void stopDock() { ++generation; pending=false; main.removeCallbacks(audit); detach(); id=-1; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
     @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
     @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }
     @Override public void onDisplayAdded(int added) {}
-    @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(HIDE_STATUS_BAR.equals(key)){ if(!prefs.getBoolean(HIDE_STATUS_BAR,true)) statusBarSession(false); else checkOwnership(); } if(RECENT.equals(key))checkOwnership(); } }
+    @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(HIDE_STATUS_BAR.equals(key)){ if(!prefs.getBoolean(HIDE_STATUS_BAR,true)) statusBarSession(false); else checkOwnership(); } } }
     @Override public IBinder onBind(Intent i) {return null;}
     @Override public void onDestroy() {++generation; pending=false; detach(); id=-1; main.removeCallbacksAndMessages(null); dm.unregisterDisplayListener(this); getSharedPreferences(STORE,MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this); stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy();}
 }
