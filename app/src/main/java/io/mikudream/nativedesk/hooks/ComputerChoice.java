@@ -79,7 +79,7 @@ final class ComputerChoice {
             if (!m.getName().contains("applyConnectionChoice") || Modifier.isStatic(m.getModifiers()) != wrapper) continue;
             Class<?>[] params = m.getParameterTypes();
             int receiver = -1, mirrorArg = -1;
-            boolean ambiguous = false;
+            boolean ambiguous = false, fieldId = false;
             for (int i = 0; i < params.length; i++) {
                 if (params[i] == boolean.class) { if (mirrorArg >= 0) ambiguous = true; mirrorArg = i; }
                 // Do not depend on an unobfuscated interface name; require a unique getId():int.
@@ -88,15 +88,27 @@ final class ComputerChoice {
                         if (receiver >= 0) ambiguous = true;
                         receiver = i;
                     }
-                } catch (NoSuchMethodException absent) { /* not the pending display */ }
+                } catch (NoSuchMethodException absent) {
+                    // R8 on OS4.0.6.0.XPMCNXM inlines getId() into this known pending-display class.
+                    if (!params[i].getName().equals("com.android.systemui.display.domain.interactor.ConnectedDisplayInteractorImpl$toInteractorPendingDisplay$1")) continue;
+                    try {
+                        java.lang.reflect.Field id = params[i].getDeclaredField("id");
+                        if (id.getType() != int.class || Modifier.isStatic(id.getModifiers())) continue;
+                        if (receiver >= 0) ambiguous = true;
+                        receiver = i; fieldId = true;
+                    } catch (NoSuchFieldException missing) { /* unsupported ROM */ }
+                }
             }
             if (ambiguous || receiver < 0 || mirrorArg < 0) continue;
             final int targetArg = receiver, choiceArg = mirrorArg;
+            final boolean readField = fieldId;
             if (NativeDeskHooks.hook(m, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     if (p.hasThrowable()) return;
                     NativeDeskHooks.safe("connection choice", () -> {
-                        int id = (Integer) XposedHelpers.callMethod(p.args[targetArg], "getId");
+                        int id = readField ? XposedHelpers.getIntField(p.args[targetArg], "id")
+                                : (Integer) XposedHelpers.callMethod(p.args[targetArg], "getId");
+                        NativeDeskHooks.log("connection choice: display=" + id + " mirror=" + p.args[choiceArg]);
                         if (id <= Display.DEFAULT_DISPLAY) return;
                         boolean mirror = (Boolean)p.args[choiceArg];
                         Handler h = new Handler(Looper.getMainLooper());

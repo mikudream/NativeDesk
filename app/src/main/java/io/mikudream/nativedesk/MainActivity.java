@@ -45,12 +45,36 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
         String overlay="\nDock 悬浮窗：" + (Settings.canDrawOverlays(this)?"已允许":"未允许");
         status.setText("等待系统确认物理扩展屏。请确认模块作用域、已重启且选择了电脑模式。" + overlay);
         for (Display d: dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+            monitorPreference(d, null, (pref, uniqueId) -> {
+                if (generation != gen || isDestroyed() || isFinishing() || pref < 1 || uniqueId == null) return;
+                action(screens,d.getName()+" · 已记住"+(pref==2?"镜像":"电脑")+" · 下次重新询问", () ->
+                    new android.app.AlertDialog.Builder(this).setTitle("下次连接时重新询问？")
+                    .setMessage("仅清除「"+d.getName()+"」的连接选择，不切换当前模式，也不会更改其他显示器。")
+                    .setNegativeButton("取消",null).setPositiveButton("重新询问",(dialog,which) -> monitorPreference(d,uniqueId,(updated,id)->{
+                        if(isDestroyed() || isFinishing())return;
+                        Toast.makeText(this,updated==0?"已清除选择。请解锁手机，拔插显示器并选择电脑。":"未能确认更改，请刷新后重试。",Toast.LENGTH_LONG).show(); refresh();
+                    })).show());
+            });
             NativeOutput.confirm(this,d,ok->{
                 if(!ok || generation!=gen || isDestroyed() || isFinishing())return;
                 action(screens,"打开桌面 · " + d.getName() + " (#" + d.getDisplayId() + ")",() -> NativeOutput.confirm(this,d,ready->{ if(!ready || !DesktopActivity.open(this,d)) Toast.makeText(this,"外屏已断开或系统拒绝启动",Toast.LENGTH_SHORT).show(); }));
-                status.setText("已识别系统扩展屏："+screens.getChildCount()+overlay);
+                status.setText("已识别系统扩展屏 · "+d.getName()+overlay);
             });
         }
+    }
+    private void monitorPreference(Display d, String expectedId, java.util.function.BiConsumer<Integer,String> done) {
+        Intent request=new Intent("io.mikudream.nativedesk."+(expectedId==null?"QUERY_MONITOR":"RESET_MONITOR"))
+                .setPackage("com.android.systemui").putExtra("displayId", d.getDisplayId());
+        if(expectedId!=null) request.putExtra("uniqueId",expectedId);
+        try { sendOrderedBroadcast(request,null,new android.content.BroadcastReceiver(){
+            @Override public void onReceive(android.content.Context c, Intent ignored){
+                Bundle data=getResultExtras(false); String id=data==null?null:data.getString("uniqueId"); int pref=-1;
+                if(getResultCode()==RESULT_OK && id!=null && (expectedId==null || expectedId.equals(id))) {
+                    String value=getResultData(); if("0".equals(value)||"1".equals(value)||"2".equals(value)) pref=Integer.parseInt(value);
+                }
+                done.accept(pref,id);
+            }
+        },main,RESULT_CANCELED,null,null); } catch(RuntimeException unavailable){ done.accept(-1,null); }
     }
     @Override public void onResume(){ super.onResume(); dm.registerDisplayListener(this,main); refresh(); }
     @Override public void onPause(){ dm.unregisterDisplayListener(this); super.onPause(); }
