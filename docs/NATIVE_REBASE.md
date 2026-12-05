@@ -1,6 +1,6 @@
 # 0.2.0-alpha1 · EXB 前端 / 系统原生输出
 
-独立实验分支 `refactor/extbridge-native`，主线和 `v0.1.4` 不移动。固定官方 `duppjuzo/ExtBridge` 提交 `ee4eca4b793311d1f41e10fb0c38b0ba3155e369` 为 `upstream/ExtBridge` Git 子模块；运行 `git submodule update --init` 即可对照全部官方源码。子模块不打包，尤其不编译其 Shell 守护进程、libadb 或虚拟屏生成逻辑。
+原生输出重构最初在 `refactor/extbridge-native` 独立验证，alpha12 起已同步至 `main`。历史标签 `v0.1.4` 保持不变。固定官方 `duppjuzo/ExtBridge` 提交 `ee4eca4b793311d1f41e10fb0c38b0ba3155e369` 为 `upstream/ExtBridge` Git 子模块；运行 `git submodule update --init` 即可对照全部官方源码。子模块不打包，尤其不编译其 Shell 守护进程、libadb 或虚拟屏生成逻辑。
 
 | 官方源码基线 | 此分支实际采用的路径 |
 |---|---|
@@ -22,4 +22,4 @@
 4. 手机在同一页面分别从左右边缘、底部滑动；再次拔线，对照手机手势表现。测试不需要切换手机默认桌面或坐标。
 5. 切回镜像或拔线。Dock 和弹窗应撤下，主屏与系统设置应保持正常。不接受单一 Binder 返回值作为热插拔验证。
 
-0.1.4 的源码和签名 APK 仍可取用；Android 通常阻止版本号降级，必要时先备份便签等数据再卸载，不能保证旧 APK 无损覆盖。正式合并前保留独立测试分支。
+0.1.4 的源码和签名 APK 仍可取用；Android 通常阻止版本号降级，必要时先备份便签等数据再卸载，不能保证旧 APK 无损覆盖。

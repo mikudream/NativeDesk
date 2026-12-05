@@ -83,7 +83,14 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
             }
         },main,RESULT_CANCELED,null,null); } catch(RuntimeException unavailable){ done.accept(-1,null); }
     }
-    @Override public void onResume(){ super.onResume(); dm.registerDisplayListener(this,main); refresh(); if(panel!=null)panel.start(); }
-    @Override public void onPause(){ if(panel!=null)panel.stop(); dm.unregisterDisplayListener(this); super.onPause(); }
-    public void onDisplayAdded(int id){refresh();} public void onDisplayChanged(int id){refresh();} public void onDisplayRemoved(int id){refresh();}
+    private boolean resumed;
+    private final Runnable refreshDisplays = this::refresh;
+    private void scheduleDisplayRefresh(int id) {
+        // The list contains secondary displays only. Coalesce bursts during hotplug/mode changes.
+        if (!resumed || id <= Display.DEFAULT_DISPLAY) return;
+        if (!main.hasCallbacks(refreshDisplays)) main.postDelayed(refreshDisplays, 100);
+    }
+    @Override public void onResume(){ super.onResume(); resumed=true; dm.registerDisplayListener(this,main); refresh(); if(panel!=null)panel.start(); }
+    @Override public void onPause(){ resumed=false; ++generation; main.removeCallbacks(refreshDisplays); if(panel!=null)panel.stop(); dm.unregisterDisplayListener(this); super.onPause(); }
+    public void onDisplayAdded(int id){scheduleDisplayRefresh(id);} public void onDisplayChanged(int id){scheduleDisplayRefresh(id);} public void onDisplayRemoved(int id){scheduleDisplayRefresh(id);}
 }

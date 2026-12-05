@@ -1,6 +1,6 @@
 # NativeDesk · HyperOS 原生扩展桌面（实验版）
 
-一个 APK 同时提供 LSPosed 桌面模式解锁、外屏启动器和 Dock。基于 [ExtBridge 官方 v3.5.6](https://github.com/duppjuzo/ExtBridge/tree/ee4eca4b793311d1f41e10fb0c38b0ba3155e369) 的桌面与 Dock，并改编 [HyperDesktopUnlock v1.12.14](https://github.com/the-marox/HyperDesktopUnlock/tree/38cc39452f6b52da358f7b77c2e2a78e58c882fa) 的系统桌面解锁逻辑。包名 `io.mikudream.nativedesk`；不依赖 EXB 守护进程，不创建虚拟屏。
+一个 APK 同时提供 LSPosed 桌面模式解锁、外屏启动器和 Dock。基于 [ExtBridge 官方 v3.5.6](https://github.com/duppjuzo/ExtBridge/tree/ee4eca4b793311d1f41e10fb0c38b0ba3155e369) 的桌面与 Dock，并改编 [HyperDesktopUnlock v1.12.14](https://github.com/the-marox/HyperDesktopUnlock/tree/38cc39452f6b52da358f7b77c2e2a78e58c882fa) 的系统桌面解锁逻辑。包名：`io.mikudream.nativedesk`。
 
 ## 安装
 

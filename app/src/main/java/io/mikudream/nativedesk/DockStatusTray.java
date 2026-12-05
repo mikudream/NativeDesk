@@ -110,7 +110,13 @@ public final class DockStatusTray extends LinearLayout {
                 new IntentFilter(Intent.ACTION_BATTERY_CHANGED), Context.RECEIVER_NOT_EXPORTED);
         receivingBattery = true;
         updateBattery(sticky);
-        sample.run();
+        // onVisibilityAggregated drives network/audio sampling, including the first draw.
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        removeCallbacks(sample);
+        if (visible && isAttachedToWindow()) sample.run();
     }
 
     @Override protected void onDetachedFromWindow() {
@@ -136,7 +142,7 @@ public final class DockStatusTray extends LinearLayout {
     }
 
     // Android has no public STREAM_MUSIC volume-change broadcast. Sample both services
-    // while mounted instead of requesting Wi-Fi/location/audio-control permissions.
+    // only while visible; a collapsed Dock does not need periodic Binder reads.
     private final Runnable sample = new Runnable() {
         @Override public void run() {
             if (!isAttachedToWindow()) return;
