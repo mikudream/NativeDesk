@@ -40,6 +40,7 @@ public final class DockService extends Service implements DisplayManager.Display
     private boolean pending;
     private WindowManager wm;
     private LinearLayout strip;
+    private android.widget.HorizontalScrollView dockWindow;
     private DisplayManager dm;
     private String mountedKey;
     private View panel;
@@ -47,7 +48,7 @@ public final class DockService extends Service implements DisplayManager.Display
     private final android.content.BroadcastReceiver fromSystemUi=new android.content.BroadcastReceiver(){
         @Override public void onReceive(Context c, Intent i){
             if(i!=null && "io.mikudream.nativedesk.OPEN_EXTERNAL_NOTIFICATIONS".equals(i.getAction()) && gestureActive && i.getIntExtra("displayId",-1)==id && strip!=null)
-                openPanel(strip.getContext(),true);
+                openPanel(strip.getContext(),Panel.NOTIFICATIONS);
         }
     };
     private void claimGesture(boolean enabled){
@@ -148,22 +149,27 @@ public final class DockService extends Service implements DisplayManager.Display
             strip.setBackground(dockBg);
             shortcut(ctx,"返回桌面",null);
             addBack(ctx);
-            for(boolean notify: new boolean[]{false,true}) {
-                TextView b=makeDockBtn(ctx,notify?"通知":"任务",0x22FFFFFF,Color.WHITE);
-                attachTactilePress(b,0.9f); b.setOnClickListener(v->openPanel(ctx,notify)); strip.addView(b);
+            for(Panel type: new Panel[]{Panel.APPS,Panel.TASKS,Panel.TOOLS,Panel.NOTIFICATIONS}) {
+                TextView b=makeDockBtn(ctx,type.label,0x22FFFFFF,Color.WHITE);
+                attachTactilePress(b,0.9f); b.setOnClickListener(v->openPanel(ctx,type)); strip.addView(b);
             }
+            strip.addView(new DockRunningApps(ctx,d));
             for (String entry:recent.split("\n")) {
                 ComponentName c=ComponentName.unflattenFromString(entry); if(c==null) continue;
                 try { ActivityInfo a=ctx.getPackageManager().getActivityInfo(c,0); if(a.enabled && a.exported) shortcut(ctx,a.loadLabel(ctx.getPackageManager()),c); }
                 catch(PackageManager.NameNotFoundException removed) { /* stale shortcut */ }
             }
-            strip.addView(new DockStatusTray(ctx));
+            DockStatusTray tray=new DockStatusTray(ctx); tray.setContentDescription("手机状态，点击打开声音与媒体"); tray.setFocusable(true);
+            tray.setOnClickListener(v->openPanel(ctx,Panel.MEDIA)); strip.addView(tray);
             dockGrip=makeDockBtn(ctx,"▴ Dock",0x22FFFFFF,Color.WHITE); strip.addView(dockGrip); dockGrip.setVisibility(View.GONE);
             dockGrip.setOnClickListener(v->{compact(false);scheduleCollapse();}); scheduleCollapse();
             WindowManager.LayoutParams lp=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
             lp.gravity=Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL; lp.y=dp(ctx,8);
-            lp.setTitle("NativeDesk shortcuts"); wm.addView(strip,lp); mountedKey=key;
+            lp.setTitle("NativeDesk shortcuts");
+            // Keep every control reachable even on narrow external screens with many tasks.
+            dockWindow=new android.widget.HorizontalScrollView(ctx); dockWindow.setHorizontalScrollBarEnabled(false);
+            dockWindow.addView(strip); wm.addView(dockWindow,lp); mountedKey=key;
             return true;
         } catch (RuntimeException rejectedOrRemoved) { stopDock(); return false; }
     }
@@ -237,21 +243,30 @@ public final class DockService extends Service implements DisplayManager.Display
     }
 
     private static int dp(Context ctx,int n){return Math.round(ctx.getResources().getDisplayMetrics().density*n);}
-    private void openPanel(Context ctx, boolean notifications){
+    private enum Panel { APPS("应用"),TASKS("任务"),TOOLS("工具"),NOTIFICATIONS("通知"),MEDIA("声音与媒体"); final String label; Panel(String label){this.label=label;} }
+    private void openPanel(Context ctx, Panel type){
+        boolean notifications=type==Panel.NOTIFICATIONS, apps=type==Panel.APPS, acceptsKeyboard=apps || type==Panel.TOOLS;
         Display display=target(); if(wm==null || strip==null || !DesktopActivity.valid(this,display))return;
         closePanel(); compact(false); main.removeCallbacks(collapse);
         try {
-            panel=notifications?new NotificationPanel(ctx,this::closePanel):new ExternalTasks(ctx,display,this::closePanel);
+            panel=switch(type){
+                case APPS -> new DockAppsPanel(ctx,display,this::closePanel);
+                case TASKS -> new ExternalTasks(ctx,display,this::closePanel);
+                case TOOLS -> new DeskToolsPanel(ctx,this::closePanel);
+                case MEDIA -> new DockMediaPanel(ctx,this::closePanel);
+                case NOTIFICATIONS -> new NotificationPanel(ctx,this::closePanel);
+            };
             android.graphics.Rect bounds=wm.getCurrentWindowMetrics().getBounds();
-            WindowManager.LayoutParams lp=new WindowManager.LayoutParams(Math.min(dp(ctx,410),bounds.width()),Math.min(dp(ctx,420),Math.max(dp(ctx,100),bounds.height()-dp(ctx,80))),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_SECURE,PixelFormat.TRANSLUCENT);
+            WindowManager.LayoutParams lp=new WindowManager.LayoutParams(Math.min(dp(ctx,apps?640:410),bounds.width()),Math.min(dp(ctx,apps?540:420),Math.max(dp(ctx,100),bounds.height()-dp(ctx,80))),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    (acceptsKeyboard?WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL:WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) | WindowManager.LayoutParams.FLAG_SECURE,PixelFormat.TRANSLUCENT);
+            if(acceptsKeyboard) lp.softInputMode=WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN;
             lp.gravity=notifications?Gravity.TOP|Gravity.START:Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL;
-            lp.y=dp(ctx,notifications?32:66); lp.setTitle(notifications?"NativeDesk notifications":"NativeDesk tasks");
+            lp.y=dp(ctx,notifications?32:66); lp.setTitle("NativeDesk "+type.name().toLowerCase(java.util.Locale.ROOT));
             wm.addView(panel,lp);
         } catch(RuntimeException unavailable){closePanel();}
     }
     private void closePanel(){View old=panel; panel=null; if(old!=null && wm!=null)try{wm.removeViewImmediate(old);}catch(RuntimeException ignored){} scheduleCollapse();}
-    private void detach() { closePanel(); pointerInside=false; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && strip!=null) try {wm.removeViewImmediate(strip);} catch(RuntimeException ignored){} strip=null; wm=null; mountedKey=null; }
+    private void detach() { closePanel(); pointerInside=false; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mountedKey=null; }
     private void stopDock() { claimGesture(false); ++generation; pending=false; main.removeCallbacks(audit); detach(); id=-1; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
     @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
     @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }

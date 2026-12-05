@@ -25,6 +25,7 @@ import java.util.Locale;
 public final class DockStatusTray extends LinearLayout {
     private final TextView network, volume, battery;
     private final TextClock clock, date;
+    private final MiniBatteryView batteryIcon;
     private final ConnectivityManager connectivity;
     private final AudioManager audio;
     private boolean receivingBattery;
@@ -46,6 +47,9 @@ public final class DockStatusTray extends LinearLayout {
         network = indicator();
         HyperUi.setStartIcon(network, HyperUi.ICON_NET, Color.WHITE, 14, 2);
         volume = indicator();
+        batteryIcon = new MiniBatteryView(context);
+        LayoutParams iconParams = new LayoutParams(dp(19), dp(10));
+        iconParams.setMarginEnd(dp(3)); addView(batteryIcon, iconParams);
         battery = indicator();
         LinearLayout times = new LinearLayout(context);
         times.setOrientation(VERTICAL);
@@ -126,7 +130,9 @@ public final class DockStatusTray extends LinearLayout {
                 (status == BatteryManager.BATTERY_STATUS_FULL && intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0);
         String pct = percent(level, scale);
         battery.setTextColor(powered ? HyperUi.HYPER_GREEN : Color.WHITE);
-        setValue(battery, (powered ? "⚡" : "▰") + pct, "电池 " + pct + (powered ? " · 充电中" : ""));
+        batteryIcon.setVisibility(level>=0 && scale>0 ? VISIBLE : GONE);
+        if (level>=0 && scale>0) batteryIcon.setBattery(Math.min(100,Math.round(100f*level/scale)),powered);
+        setValue(battery, (powered ? "⚡" : "") + pct, "电池 " + pct + (powered ? " · 充电中" : ""));
     }
 
     // Android has no public STREAM_MUSIC volume-change broadcast. Sample both services

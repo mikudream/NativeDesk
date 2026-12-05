@@ -92,7 +92,7 @@ final class DesktopQuery {
 
     private static final class TaskBroker extends BroadcastReceiver {
         final Object atm;
-        final HashMap<String,Selection> choices = new HashMap<>();
+        final HashMap<String,Selection> panelChoices = new HashMap<>(), dockChoices = new HashMap<>();
         TaskBroker(Object atm) { this.atm = atm; }
 
         @Override public void onReceive(Context c, Intent i) {
@@ -100,6 +100,9 @@ final class DesktopQuery {
             setResult(Activity.RESULT_CANCELED, null, null);
             try {
                 boolean list = LIST.equals(i.getAction());
+                String client=i.getStringExtra("client");
+                if(client!=null && !"dock".equals(client))return;
+                HashMap<String,Selection> choices=client==null?panelChoices:dockChoices;
                 if ((!list && !FOCUS.equals(i.getAction())) || !"android".equals(i.getPackage())) return;
                 int id = i.getIntExtra("displayId", -1);
                 long age = SystemClock.elapsedRealtime() - i.getLongExtra("issued", -10_000);

@@ -2,6 +2,7 @@
     <permission android:name="io.mikudream.nativedesk.permission.QUERY_DESKTOP" android:protectionLevel="signature" />
     <uses-permission android:name="io.mikudream.nativedesk.permission.QUERY_DESKTOP" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
