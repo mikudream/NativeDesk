@@ -32,6 +32,7 @@ public final class NativeDeskHooks implements IXposedHookLoadPackage {
         if (ui) {
             safe("external status window", () -> ExternalStatusBar.install(lp));
             safe("Computer button", () -> ComputerChoice.installDialog(lp));
+            safe("reopen mode picker", () -> ModePrompt.install(lp));
             safe("Computer choice", () -> ComputerChoice.installChoice(lp));
             safe("desktop state query", () -> DesktopQuery.install(lp));
         }

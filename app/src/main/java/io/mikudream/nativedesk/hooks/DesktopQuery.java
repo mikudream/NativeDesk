@@ -198,6 +198,29 @@ final class DesktopQuery {
         }
     }
 
+    private static boolean physicalMonitor(Display d) {
+        return d!=null && d.isValid() && d.getDisplayId()>0 && (Integer)XposedHelpers.callMethod(d,"getType")==2
+                && (d.getFlags() & Display.FLAG_PRIVATE)==0 && XposedHelpers.callMethod(d,"getUniqueId") instanceof String uid && uid.startsWith("local:");
+    }
+    // In mirror/pending mode the ROM can omit the output from CATEGORY_PRESENTATION.
+    // Enumerate public physical connectors only, never iterate disconnected preference records.
+    private static Bundle monitorList(DisplayManager dm) {
+        Display[] displays;
+        try { displays=dm.getDisplays((String)XposedHelpers.getStaticObjectField(DisplayManager.class,"DISPLAY_CATEGORY_ALL_INCLUDING_DISABLED")); }
+        catch(Throwable noHiddenCategory){displays=dm.getDisplays();}
+        ArrayList<Integer> ids=new ArrayList<>(), prefs=new ArrayList<>(); ArrayList<String> keys=new ArrayList<>(), names=new ArrayList<>();
+        for(Display d:displays){
+            if(!physicalMonitor(d))continue;
+            String uid=(String)XposedHelpers.callMethod(d,"getUniqueId"); if(keys.contains(uid))continue;
+            int pref=(Integer)XposedHelpers.callMethod(dm,"getExternalDisplayConnectionPreference",uid);
+            if(pref<0||pref>2)continue;
+            ids.add(d.getDisplayId());keys.add(uid);names.add(d.getName());prefs.add(pref);
+        }
+        Bundle b=new Bundle(); b.putIntArray("displayIds",ids.stream().mapToInt(Integer::intValue).toArray());
+        b.putIntArray("preferences",prefs.stream().mapToInt(Integer::intValue).toArray());
+        b.putStringArray("names",names.toArray(new String[0])); b.putStringArray("uniqueIds",keys.toArray(new String[0]));return b;
+    }
+
     static void install(LoadPackageParam lp) throws RuntimeException {
         String name = lp.appInfo == null ? null : lp.appInfo.className;
         if (name == null) name = "com.android.systemui.SystemUIApplication";
@@ -220,18 +243,26 @@ final class DesktopQuery {
                                 boolean query = (APP + ".QUERY_MONITOR").equals(i.getAction());
                                 boolean reset = (APP + ".RESET_MONITOR").equals(i.getAction());
                                 boolean back = BACK.equals(i.getAction());
-                                if (!query && !reset && !back && !ACTION.equals(i.getAction())) return;
+                                boolean list = (APP+".LIST_MODE_MONITORS").equals(i.getAction());
+                                if (!list && !query && !reset && !back && !ACTION.equals(i.getAction())) return;
                                 int id = i.getIntExtra("displayId", -1);
-                                if (id <= 0) return;
+                                if (!list && id <= 0) return;
                                 int current = (Integer)XposedHelpers.callStaticMethod(ActivityManager.class, "getCurrentUser");
                                 int sender = (Integer)XposedHelpers.callMethod(this, "getSendingUserId");
                                 if (current != sender) return;
                                 Object user = XposedHelpers.callStaticMethod(UserHandle.class, "of", current);
                                 Context uc = (Context)XposedHelpers.callMethod(c, "createContextAsUser", user, 0);
                                 DisplayManager dm = uc.getSystemService(DisplayManager.class);
-                                Display d = dm == null ? null : dm.getDisplay(id);
-                                if (d == null || !d.isValid() || d.getDisplayId() != id || (Integer)XposedHelpers.callMethod(d,"getType") != 2
-                                        || (d.getFlags() & (Display.FLAG_PRIVATE | Display.FLAG_PRESENTATION)) != Display.FLAG_PRESENTATION) return;
+                                if(dm==null)return;
+                                if(list || reset){
+                                    long age=SystemClock.elapsedRealtime()-i.getLongExtra("issued",-10000);
+                                    android.app.KeyguardManager kg=uc.getSystemService(android.app.KeyguardManager.class);
+                                    if(age<0 || age>5000 || kg==null || kg.isDeviceLocked() || kg.isKeyguardLocked())return;
+                                }
+                                if(list){setResult(Activity.RESULT_OK,null,monitorList(dm));return;}
+                                Display d=dm.getDisplay(id);
+                                if(!physicalMonitor(d) || d.getDisplayId()!=id) return;
+                                if(!query && !reset && (d.getFlags() & Display.FLAG_PRESENTATION)==0)return;
                                 if (query || reset) {
                                     String uid=(String)XposedHelpers.callMethod(d,"getUniqueId");
                                     if(uid==null || uid.isEmpty()) return;
@@ -254,7 +285,7 @@ final class DesktopQuery {
                     // SystemUI commonly runs as user 0 even for a secondary foreground user.
                     Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
                     IntentFilter filter=new IntentFilter(ACTION);
-                    filter.addAction(APP+".QUERY_MONITOR"); filter.addAction(APP+".RESET_MONITOR");
+                    filter.addAction(APP+".QUERY_MONITOR"); filter.addAction(APP+".RESET_MONITOR"); filter.addAction(APP+".LIST_MODE_MONITORS");
                     filter.addAction(BACK);
                     XposedHelpers.callMethod(ui, "registerReceiverAsUser", receiver, all, filter,
                             PERMISSION, null, Context.RECEIVER_EXPORTED);
