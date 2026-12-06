@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.view.Display;
 import android.view.GestureDetector;
@@ -62,11 +63,42 @@ final class HandsetBlackoutWindow {
         return d != null && d.isValid() && d.getDisplayId() == PHONE;
     }
 
+    private static final long RENEW_MS = 1000;
+    private long lastIssued = -1;
+
+    // This non-focusable overlay cannot observe occlusion by an expanded notification shade
+    // on all ROMs. SystemUI must independently gate its shade/keyguard and expire the lease
+    // if this process dies. View/window visibility is not proof of actual pixel coverage.
+    private boolean visibleOnPhone() {
+        return shade != null && shade.isAttachedToWindow() && phoneWindow(shade)
+                && shade.isShown() && shade.getWindowVisibility() == View.VISIBLE;
+    }
+
+    private void sendBars(boolean active, long issued) {
+        // The dynamically registered SystemUI receiver requires QUERY_DESKTOP of the sender.
+        app.sendBroadcast(new Intent("io.mikudream.nativedesk.HANDSET_BLACKOUT_BARS")
+                .setPackage("com.android.systemui").putExtra("displayId", external)
+                .putExtra("active", active).putExtra("issuedElapsedRealtime", issued));
+    }
+
+    private void renewBars() {
+        if (!shown || !visibleOnPhone()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (lastIssued >= 0 && now - lastIssued < RENEW_MS) return;
+        try {
+            sendBars(true, now);
+            lastIssued = now;
+        } catch (RuntimeException unavailable) { /* Receiver lease expires if delivery fails. */ }
+    }
+
     private final Runnable audit = new Runnable() {
         @Override public void run() {
             if (!shown) return;
-            if (!eligible(external) || !phoneWindow(shade) || !shade.isShown()) close();
-            else main.postDelayed(this, 500);
+            if (!eligible(external) || !visibleOnPhone()) { close(); return; }
+            renewBars();
+            // First attach may fall between audit ticks; schedule that first renewal on time.
+            long untilRenew = lastIssued < 0 ? 500 : lastIssued + RENEW_MS - SystemClock.elapsedRealtime();
+            main.postDelayed(this, untilRenew <= 0 ? 500 : Math.min(500, untilRenew));
         }
     };
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
@@ -114,6 +146,7 @@ final class HandsetBlackoutWindow {
             // already targeted display 0; check the actual View display as soon as attached.
             if ((view.isAttachedToWindow() && !phoneWindow(view)) || !eligible(id)) { close(); return false; }
             shown = true;
+            renewBars(); // Synchronous attach; otherwise onAttachedToWindow handles first send.
             main.postDelayed(audit, 500);
             return true;
         } catch (RuntimeException unavailable) { close(); return false; }
@@ -128,7 +161,12 @@ final class HandsetBlackoutWindow {
         shown = false;
         shade = null;
         windows = null;
+        if (external > PHONE) {
+            try { sendBars(false, SystemClock.elapsedRealtime()); }
+            catch (RuntimeException unavailable) { /* Best effort; SystemUI's lease bounds failure. */ }
+        }
         external = Display.INVALID_DISPLAY;
+        lastIssued = -1;
         main.removeCallbacks(audit);
         if (old != null && wm != null) {
             try { wm.removeViewImmediate(old); } catch (IllegalArgumentException alreadyGone) { /* Not added or already removed. */ }
@@ -198,6 +236,16 @@ final class HandsetBlackoutWindow {
             if (tracking) detector.onTouchEvent(e);
             if (action == MotionEvent.ACTION_UP) tracking = false;
             return true; // All touch streams are consumed, even ones that cannot dismiss.
+        }
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (shown && shade == this && eligible(external)) renewBars();
+        }
+        @Override protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (shade != this || !shown) return;
+            if (visibility == View.VISIBLE && eligible(external)) renewBars();
+            else main.post(() -> { if (shade == this) close(); });
         }
         @Override protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();

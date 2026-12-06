@@ -7,8 +7,8 @@ android {
         applicationId = "io.mikudream.nativedesk"
         minSdk = 37
         targetSdk = 37
-        versionCode = 18
-        versionName = "0.2.0-alpha13"
+        versionCode = 19
+        versionName = "0.2.0-alpha14"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

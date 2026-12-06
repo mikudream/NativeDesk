@@ -28,6 +28,30 @@ final class ExternalStatusBar implements DisplayManager.DisplayListener {
     private String physicalId;
     private long expires;
 
+    // Separate protocol: authorizes only two phone hosts; never extends the external status lease.
+    private static final String BLACKOUT = APP + ".HANDSET_BLACKOUT_BARS";
+    private static final long PHONE_TTL = 4000, AUDIT_MS = 500;
+    private enum PhoneWindow {
+        STATUS("com.android.systemui.statusbar.window.StatusBarWindowView", WindowManager.LayoutParams.TYPE_STATUS_BAR, "StatusBar"),
+        NAV("com.android.systemui.navigationbar.views.NavigationBarFrame", 2019 /* TYPE_NAVIGATION_BAR @hide */, "NavigationBar0"),
+        // Read-only sentinel. Never override the shade's host result or traverse it on release.
+        SHADE("com.android.systemui.shade.NotificationShadeWindowView", 2040 /* TYPE_NOTIFICATION_SHADE */, "NotificationShade");
+        final String cls, title; final int type;
+        PhoneWindow(String cls, int type, String title) { this.cls = cls; this.type = type; this.title = title; }
+    }
+    private final IdentityHashMap<Object, View> phoneBars = new IdentityHashMap<>();
+    private View phoneShade;
+    private Context phoneUserContext;
+    private int phoneSource = -1, phoneUser = -1;
+    private String phoneSourceIdentity;
+    private long phoneUntil, lastIssued = -1;
+    private final Runnable auditPhone = new Runnable() {
+        @Override public void run() {
+            if (!phoneValid()) { releasePhone(); return; }
+            main.postDelayed(this, Math.min(AUDIT_MS, Math.max(0, phoneUntil - SystemClock.elapsedRealtime())));
+        }
+    };
+
     static void install(LoadPackageParam lp) {
         if (!UI.equals(lp.packageName) || !UI.equals(lp.processName)) return;
         try {
@@ -51,9 +75,10 @@ final class ExternalStatusBar implements DisplayManager.DisplayListener {
                 }
             }) || !NativeDeskHooks.hook(visibility, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
-                    if (p.hasThrowable() || state.display < 1 || Looper.myLooper() != state.main.getLooper()) return;
+                    if (p.hasThrowable() || Looper.myLooper() != state.main.getLooper()) return;
                     View root = state.bars.get(p.thisObject);
-                    if (root != null && state.owns(root)) p.setResult(View.GONE);
+                    if (state.display > 0 && root != null && state.owns(root)) { p.setResult(View.GONE); return; }
+                    if (state.phoneSource > 0) state.phoneVisibility(p);
                 }
             })) return;
             NativeDeskHooks.hook(app.getMethod("onCreate"), new XC_MethodHook() {
@@ -113,21 +138,125 @@ final class ExternalStatusBar implements DisplayManager.DisplayListener {
         // window while we held the lease. Never restore a snapshot or force VISIBLE.
         redraw(previous);
     }
-    @Override public void onDisplayRemoved(int id) { if (display == id) release(); }
-    @Override public void onDisplayAdded(int id) { if (display == id) release(); }
-    @Override public void onDisplayChanged(int id) { if (display == id && !valid()) release(); }
+    private static PhoneWindow classify(View v) {
+        if (v == null || !v.isAttachedToWindow() || v != v.getRootView() || v.getDisplay() == null
+                || v.getDisplay().getDisplayId() != Display.DEFAULT_DISPLAY || !UI.equals(v.getContext().getPackageName())
+                || !(v.getLayoutParams() instanceof WindowManager.LayoutParams lp)
+                || (lp.packageName != null && !UI.equals(lp.packageName))) return null; // WM may fill owner only on its copy.
+        for (PhoneWindow k : PhoneWindow.values()) if (lp.type == k.type && k.cls.equals(v.getClass().getName())
+                && k.title.contentEquals(lp.getTitle())) return k;
+        return null;
+    }
+    private boolean phoneValid() {
+        try {
+            if (phoneSource <= 0 || SystemClock.elapsedRealtime() >= phoneUntil || phoneUser != currentUser()
+                    || classify(phoneShade) != PhoneWindow.SHADE || phoneShade.getVisibility() == View.VISIBLE) return false;
+            Display d = displays.getDisplay(Display.DEFAULT_DISPLAY);
+            PowerManager pm = phoneUserContext.getSystemService(PowerManager.class);
+            android.app.KeyguardManager km = phoneUserContext.getSystemService(android.app.KeyguardManager.class);
+            return d != null && d.isValid() && d.getState() == Display.STATE_ON && pm != null && pm.isInteractive()
+                    && km != null && !km.isKeyguardLocked() && !km.isDeviceLocked()
+                    && phoneSourceIdentity.equals(physical(displays.getDisplay(phoneSource)))
+                    && Settings.Secure.getInt(phoneUserContext.getContentResolver(), MIRROR, -1) == 0;
+        } catch (Throwable unavailable) { return false; }
+    }
+    private void phoneVisibility(XC_MethodHook.MethodHookParam p) {
+        try {
+            Object host = p.thisObject;
+            if (!(XposedHelpers.callMethod(host, "getView") instanceof View v)) return;
+            PhoneWindow k = classify(v);
+            if (k == null || XposedHelpers.callMethod(v, "getViewRootImpl") != host) return;
+            if (k == PhoneWindow.SHADE) {
+                // Also observe the ROM result: app/inherited visibility can differ from View visibility.
+                if (v != phoneShade || Integer.valueOf(View.VISIBLE).equals(p.getResult())) releasePhone();
+            } else if (phoneValid()) {
+                phoneBars.put(host, v); p.setResult(View.GONE);
+            } else releasePhone();
+        } catch (Throwable unavailable) { releasePhone(); }
+    }
+    private void discoverPhoneRoots() {
+        // SystemUI's own roots only. Enumeration is read-only and happens on lease acquisition,
+        // not each frame. New bar roots are checked in their own getHostVisibility callback.
+        Object global = XposedHelpers.callStaticMethod(XposedHelpers.findClass("android.view.WindowManagerGlobal", null), "getInstance");
+        for (Object item : (Iterable<?>) XposedHelpers.callMethod(global, "getWindowViews")) {
+            if (!(item instanceof View v)) continue;
+            PhoneWindow k = classify(v);
+            if (k == null) continue;
+            Object host = XposedHelpers.callMethod(v, "getViewRootImpl");
+            if (host == null || XposedHelpers.callMethod(host, "getView") != v) continue;
+            if (k == PhoneWindow.SHADE) {
+                if (phoneShade != null) throw new IllegalStateException("ambiguous phone shade");
+                phoneShade = v;
+            } else phoneBars.put(host, v);
+        }
+    }
+    private void redrawPhone() {
+        phoneBars.forEach((host, v) -> {
+            try {
+                PhoneWindow k = classify(v);
+                if ((k == PhoneWindow.STATUS || k == PhoneWindow.NAV) && XposedHelpers.callMethod(host, "getView") == v) schedule(host, v);
+            } catch (Throwable ignored) { /* Detached/replaced host has nothing to restore. */ }
+        });
+    }
+    private void releasePhone() {
+        // Invalidate queued pre-screen-switch/pre-removal and reordered heartbeats as well.
+        lastIssued = Math.max(lastIssued, SystemClock.elapsedRealtime());
+        main.removeCallbacks(auditPhone);
+        phoneSource = phoneUser = -1; phoneUntil = 0; phoneSourceIdentity = null; phoneUserContext = null; phoneShade = null;
+        redrawPhone(); phoneBars.clear();
+    }
+    private void receivePhone(BroadcastReceiver receiver, Context c, Intent i) {
+        try {
+            if (i == null || !BLACKOUT.equals(i.getAction()) || !UI.equals(i.getPackage())) return;
+            int sender = (Integer)XposedHelpers.callMethod(receiver, "getSendingUserId");
+            if (sender < 0 || sender != currentUser()) return;
+            long now = SystemClock.elapsedRealtime(), issued = i.getLongExtra("issuedElapsedRealtime", -1);
+            int id = i.getIntExtra("displayId", -1);
+            if (id <= 0 || issued < 0 || issued > now || now - issued >= PHONE_TTL || !i.hasExtra("active")) return;
+            boolean active = i.getBooleanExtra("active", false);
+            if (issued < lastIssued || (issued == lastIssued && active)) return; // revoke wins ties
+            lastIssued = issued;
+            if (!active) { if (id == phoneSource && sender == phoneUser) releasePhone(); return; }
+            String identity = physical(displays.getDisplay(id));
+            if (identity == null) { releasePhone(); return; }
+            boolean changed = id != phoneSource || sender != phoneUser || !identity.equals(phoneSourceIdentity) || now >= phoneUntil;
+            if (changed) {
+                if (phoneSource > 0) { releasePhone(); lastIssued = issued; } // replacement: keep the sender's ordering
+                discoverPhoneRoots();
+                UserHandle handle = (UserHandle)XposedHelpers.callStaticMethod(UserHandle.class, "of", sender);
+                phoneUserContext = (Context)XposedHelpers.callMethod(c, "createContextAsUser", handle, 0);
+                phoneSource = id; phoneUser = sender; phoneSourceIdentity = identity;
+            }
+            phoneUntil = issued + PHONE_TTL; // Never restart a lease at delivery time.
+            main.removeCallbacks(auditPhone);
+            auditPhone.run();
+            if (changed && phoneSource > 0) redrawPhone();
+        } catch (Throwable unavailable) { releasePhone(); }
+    }
+    @Override public void onDisplayRemoved(int id) {
+        if (display == id) release();
+        if (phoneSource < 0 || id == phoneSource || id == Display.DEFAULT_DISPLAY) releasePhone();
+    }
+    @Override public void onDisplayAdded(int id) { onDisplayRemoved(id); }
+    @Override public void onDisplayChanged(int id) {
+        if (display == id && !valid()) release();
+        if ((id == phoneSource || id == Display.DEFAULT_DISPLAY) && !phoneValid()) releasePhone();
+    }
 
     private void register(Context context) {
         displays = context.getSystemService(DisplayManager.class);
         displays.registerDisplayListener(this, main);
         // Both observers are registered before accepting any leases, so failure leaves SystemUI untouched.
         XposedHelpers.callMethod(context.getContentResolver(), "registerContentObserver", Settings.Secure.getUriFor(MIRROR), false,
-                new ContentObserver(main) { @Override public void onChange(boolean self) { if (display > 0 && !valid()) release(); } }, -1);
+                new ContentObserver(main) { @Override public void onChange(boolean self) {
+                    if (display > 0 && !valid()) release();
+                    if (phoneSource > 0 && !phoneValid()) releasePhone();
+                } }, -1);
         Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
         IntentFilter lifecycle = new IntentFilter("android.intent.action.USER_SWITCHED");
         lifecycle.addAction(Intent.ACTION_SCREEN_OFF);
         XposedHelpers.callMethod(context, "registerReceiverAsUser", new BroadcastReceiver() {
-            @Override public void onReceive(Context c, Intent i) { release(); }
+            @Override public void onReceive(Context c, Intent i) { release(); releasePhone(); }
         }, all, lifecycle, null, main, Context.RECEIVER_NOT_EXPORTED);
         XposedHelpers.callMethod(context, "registerReceiverAsUser", new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) {
@@ -151,5 +280,8 @@ final class ExternalStatusBar implements DisplayManager.DisplayListener {
                 } catch (Throwable unavailable) { release(); }
             }
         }, all, new IntentFilter(SESSION), APP + ".permission.QUERY_DESKTOP", main, Context.RECEIVER_EXPORTED);
+        XposedHelpers.callMethod(context, "registerReceiverAsUser", new BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) { receivePhone(this, c, i); }
+        }, all, new IntentFilter(BLACKOUT), APP + ".permission.QUERY_DESKTOP", main, Context.RECEIVER_EXPORTED);
     }
 }
