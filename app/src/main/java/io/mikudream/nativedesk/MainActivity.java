@@ -40,9 +40,9 @@ public final class MainActivity extends Activity implements DisplayManager.Displ
             box.setOnCheckedChangeListener((v,checked)->dock.edit().putBoolean(opt[0],checked).apply()); column.addView(box);
         }
         Button panelButton = new Button(this); column.addView(panelButton);
-        TextView panelStatus = label(column,"正在确认手机屏幕状态",14);
+        TextView panelStatus = label(column,"",14);
         panel = new HandsetPanelControl(this,panelButton,panelStatus,-1);
-        label(column,"控制手机内屏时，外接桌面继续运行。系统的自动锁屏时间仍然生效，点亮后已锁定时请在手机上正常解锁。",14);
+        label(column,"黑屏只用黑色遮罩覆盖手机应用画面，不会关闭屏幕电源或改变锁屏时间。系统栏、键盘等仍可能显示。双击黑色区域或点按外屏 Dock 的「恢复」即可移除；锁屏后仍需正常解锁。",14);
         status = label(column,"",16); screens = new LinearLayout(this); screens.setOrientation(LinearLayout.VERTICAL); column.addView(screens);
         action(column,"刷新显示状态",this::refresh);
     }

@@ -42,6 +42,44 @@ public final class DockService extends Service implements DisplayManager.Display
     private Panel panelType;
     private DockStatusTray tray;
     private HandsetPanelControl handset;
+    private BlackoutSession blackout;
+
+    /** One capability per mounted strip; a stale click cannot address a replacement display or user. */
+    private final class BlackoutSession implements HandsetPanelControl.Session {
+        private final int external = id;
+        private final HandsetBlackoutWindow window = new HandsetBlackoutWindow(DockService.this,
+                this::available, HandsetPanelControl::changed);
+        @Override public int displayId() { return external; }
+        @Override public boolean available() {
+            if (this != blackout || external != id || !mounted || strip == null || !strip.isAttachedToWindow()) return false;
+            try {
+                Display phone = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                android.os.UserManager user = getSystemService(android.os.UserManager.class);
+                android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+                android.app.KeyguardManager lock = getSystemService(android.app.KeyguardManager.class);
+                return user != null && user.isUserForeground() && user.isUserUnlocked()
+                        && power != null && power.isInteractive() && lock != null && !lock.isKeyguardLocked()
+                        && !lock.isDeviceLocked() && phone != null && phone.isValid() && phone.getState() == Display.STATE_ON
+                        && Settings.canDrawOverlays(DockService.this) && DesktopActivity.valid(DockService.this, target());
+            } catch (RuntimeException unavailable) { return false; }
+        }
+        @Override public boolean showing() { return window.isShowing(); }
+        @Override public boolean setShowing(boolean show) {
+            if (!available()) return false;
+            if (show) return window.show(external);
+            window.close(); return !window.isShowing();
+        }
+    }
+    private void updateBlackout(boolean clear) {
+        if (blackout != null && blackout.showing() && (clear || !blackout.available())) blackout.window.close();
+        HandsetPanelControl.changed();
+    }
+    private final android.content.BroadcastReceiver handsetLifecycle = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            updateBlackout(Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_USER_BACKGROUND.equals(action));
+        }
+    };
     private boolean trayPressed;
     private final Runnable dismissControl = () -> { if(panelType==Panel.CONTROL && !trayPressed) closePanel(); };
     static final String HIDE_STATUS_BAR="hide_external_status_bar";
@@ -83,6 +121,10 @@ public final class DockService extends Service implements DisplayManager.Display
     @Override public void onCreate() {
         super.onCreate(); dm=getSystemService(DisplayManager.class);
         dm.registerDisplayListener(this, main);
+        android.content.IntentFilter lifecycle = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
+        lifecycle.addAction(Intent.ACTION_SCREEN_ON); lifecycle.addAction(Intent.ACTION_USER_PRESENT);
+        lifecycle.addAction(Intent.ACTION_USER_BACKGROUND); lifecycle.addAction(Intent.ACTION_USER_FOREGROUND);
+        registerReceiver(handsetLifecycle, lifecycle, Context.RECEIVER_NOT_EXPORTED);
         dockPreferences(this).registerOnSharedPreferenceChangeListener(this);
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL,"外屏 Dock",NotificationManager.IMPORTANCE_LOW));
@@ -115,9 +157,8 @@ public final class DockService extends Service implements DisplayManager.Display
             if (!Boolean.TRUE.equals(ok)) { stopDock(); return; }
             if (refresh()) {
                 statusBarSession(dockPreferences(this).getBoolean(HIDE_STATUS_BAR,true));
-                // A heartbeat can only maintain a user-requested physical panel override.
-                // Stopping the Dock never creates an override or wakes/unlocks a device.
-                handset.renew();
+                // Reuse the Dock's existing physical-output audit; no handset IPC or renewal.
+                updateBlackout(false);
                 main.removeCallbacks(audit); main.postDelayed(audit,3000);
             }
         });
@@ -187,6 +228,12 @@ public final class DockService extends Service implements DisplayManager.Display
             // Keep every control reachable even on narrow external screens with many tasks.
             dockWindow=new android.widget.HorizontalScrollView(ctx); dockWindow.setHorizontalScrollBarEnabled(false);
             dockWindow.addView(strip); wm.addView(dockWindow,lp); mounted=true;
+            blackout = new BlackoutSession();
+            HandsetPanelControl.publish(blackout);
+            strip.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                public void onViewAttachedToWindow(View v) { if (v == strip) updateBlackout(false); }
+                public void onViewDetachedFromWindow(View v) { if (v == strip) updateBlackout(true); }
+            });
             handset.start();
             return true;
         } catch (RuntimeException rejectedOrRemoved) { stopDock(); return false; }
@@ -300,12 +347,19 @@ public final class DockService extends Service implements DisplayManager.Display
         } catch(RuntimeException unavailable){closePanel();}
     }
     private void closePanel(){main.removeCallbacks(dismissControl); panelType=null; if(tray!=null)tray.setBackgroundTintList(null); View old=panel; panel=null; if(old!=null && wm!=null)try{wm.removeViewImmediate(old);}catch(RuntimeException ignored){} scheduleCollapse();}
-    private void detach() { if(handset!=null){handset.stop(); handset=null;} statusBarSession(false); closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mounted=false; }
+    private void detach() {
+        BlackoutSession old = blackout;
+        blackout = null;
+        if (old != null) { HandsetPanelControl.withdraw(old); old.window.close(); }
+        if(handset!=null){handset.stop(); handset=null;} statusBarSession(false); closePanel(); pointerInside=false; trayPressed=false; tray=null; dockGrip=null; main.removeCallbacks(collapse); if (wm!=null && dockWindow!=null) try {wm.removeViewImmediate(dockWindow);} catch(RuntimeException ignored){} dockWindow=null; strip=null; wm=null; mounted=false; }
     private void stopDock() { ++generation; pending=false; main.removeCallbacks(audit); detach(); id=-1; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
-    @Override public void onDisplayChanged(int changed) { if(changed==id && id>0) checkOwnership(); }
-    @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); }
-    @Override public void onDisplayAdded(int added) {}
+    @Override public void onDisplayChanged(int changed) {
+        if (changed == Display.DEFAULT_DISPLAY) updateBlackout(false);
+        if (changed == id && id > 0) { updateBlackout(false); checkOwnership(); }
+    }
+    @Override public void onDisplayRemoved(int removed) { if(removed==id) stopDock(); else updateBlackout(true); }
+    @Override public void onDisplayAdded(int added) { updateBlackout(true); }
     @Override public void onSharedPreferenceChanged(SharedPreferences prefs,String key) { if(id>0){ if("autohide".equals(key)){ compact(false);scheduleCollapse(); } if(HIDE_STATUS_BAR.equals(key)){ if(!prefs.getBoolean(HIDE_STATUS_BAR,true)) statusBarSession(false); else checkOwnership(); } } }
     @Override public IBinder onBind(Intent i) {return null;}
-    @Override public void onDestroy() {++generation; pending=false; detach(); id=-1; main.removeCallbacksAndMessages(null); dm.unregisterDisplayListener(this); getSharedPreferences(STORE,MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this); stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy();}
+    @Override public void onDestroy() {++generation; pending=false; detach(); id=-1; main.removeCallbacksAndMessages(null); dm.unregisterDisplayListener(this); unregisterReceiver(handsetLifecycle); getSharedPreferences(STORE,MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this); stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy();}
 }
