@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.PorterDuff;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
+import android.media.session.PlaybackState;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -20,7 +21,7 @@ import static io.mikudream.nativedesk.HyperUi.dp;
  * helper/src/com/extbridge/helper/BridgeService.java: buildMirAudioCard, buildMirMediaCard,
  * makeMirrorCard, makeMirPillBtn, makeMirLabel, adjustMirVolume and sendMirMediaKey.
  * NativeDesk owns the external overlay; Android owns stream volume and media-key routing.
- * This panel does not query a daemon, notification listener, player identity or metadata.
+ * Also queries SystemBridge telemetry via MediaSessionManager and AudioDeviceInfo without NotificationListenerService.
  */
 public final class DockMediaPanel extends LinearLayout {
     private static final int TITLE = 0xFFF8FAFC, SUB = 0xFFCBD5E1;
@@ -29,8 +30,9 @@ public final class DockMediaPanel extends LinearLayout {
     private TextView mMirAudioRoute, mMirAudioSub, mMirMediaBadge, mMirMediaTitle, mMirMediaSub, muteButton;
     private ProgressBar mMirVolProg;
     private LinearLayout volumeButtons, mediaButtons;
-    private long errorUntil;
+    private long errorUntil, lastTelemetryMs;
     private String actionError;
+    private SystemBridgeClient.Telemetry lastTelemetry;
 
     public DockMediaPanel(Context externalWindowContext, Runnable onClose) {
         super(externalWindowContext);
@@ -243,13 +245,21 @@ public final class DockMediaPanel extends LinearLayout {
                 enableRow(volumeButtons, !fixed);
             } catch (RuntimeException ignored) { /* Report unavailable below. */ }
             try {
-                boolean active = mAm.isMusicActive();
-                mMirMediaTitle.setText(active ? "检测到媒体音频活动" : "未检测到正在播放的应用");
-                mMirMediaSub.setText(active ? "播放按键由系统分发；不读取曲目信息。" : "可尝试恢复播放；如无响应，请先打开播放器。");
+                long now = SystemClock.uptimeMillis();
+                if (now - lastTelemetryMs >= 1400L) {
+                    lastTelemetryMs = now;
+                    SystemBridgeClient.queryTelemetry(getContext(), t -> {
+                        if (!isAttachedToWindow()) return;
+                        lastTelemetry = t;
+                        applyTelemetry(available);
+                    });
+                }
+                applyTelemetry(available);
                 mediaOk = true;
             } catch (RuntimeException ignored) { /* Report unavailable below. */ }
         }
         if (!volumeOk) {
+            mMirAudioRoute.setText("媒体音量");
             mMirAudioSub.setText(available ? "无法读取媒体音量" : "外屏或音频服务不可用");
             mMirVolProg.setProgress(0);
             enableRow(volumeButtons, false);
@@ -262,6 +272,34 @@ public final class DockMediaPanel extends LinearLayout {
             mMirMediaSub.setText(actionError);
         }
         enableRow(mediaButtons, mediaOk);
+    }
+
+    private void applyTelemetry(boolean available) {
+        if (!available || !isAttachedToWindow()) return;
+        SystemBridgeClient.Telemetry t = lastTelemetry;
+        if (t != null && t.valid && !t.audioRoute.isEmpty()) {
+            mMirAudioRoute.setText("输出: " + t.audioRoute);
+        } else {
+            mMirAudioRoute.setText("媒体音量");
+        }
+        if (t != null && t.valid && (!t.mediaTitle.isEmpty() || !t.mediaAppLabel.isEmpty())) {
+            boolean playing = t.mediaState == PlaybackState.STATE_PLAYING;
+            mMirMediaBadge.setText(playing ? "正在播放" : "已暂停");
+            mMirMediaTitle.setText(t.mediaTitle.isEmpty() ? t.mediaAppLabel : t.mediaTitle);
+            StringBuilder sub = new StringBuilder();
+            if (!t.mediaArtist.isEmpty()) sub.append(t.mediaArtist);
+            if (!t.mediaAppLabel.isEmpty()) {
+                if (sub.length() > 0) sub.append(" · ");
+                sub.append(t.mediaAppLabel);
+            }
+            if (sub.length() == 0) sub.append(playing ? "媒体会话控制" : "已连接媒体会话");
+            mMirMediaSub.setText(sub.toString());
+        } else {
+            boolean active = mAm != null && mAm.isMusicActive();
+            mMirMediaBadge.setText("媒体播放");
+            mMirMediaTitle.setText(active ? "检测到媒体音频活动" : "未检测到正在播放的应用");
+            mMirMediaSub.setText(active ? "播放按键由系统分发" : "可尝试恢复播放；如无响应，请先打开播放器。");
+        }
     }
 
     private final Runnable tick = new Runnable() {

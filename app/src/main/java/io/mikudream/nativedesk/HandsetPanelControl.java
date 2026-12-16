@@ -17,9 +17,16 @@ final class HandsetPanelControl {
 
     private static Session current;
     private static final HashSet<HandsetPanelControl> observers = new HashSet<>();
+    private static final HashSet<Runnable> listeners = new HashSet<>();
+    static Session currentSession() { return current; }
+    static void addListener(Runnable r) { if (r != null) listeners.add(r); }
+    static void removeListener(Runnable r) { if (r != null) listeners.remove(r); }
     static void publish(Session session) { current = session; changed(); }
     static void withdraw(Session session) { if (current == session) { current = null; changed(); } }
-    static void changed() { for (HandsetPanelControl c : observers) c.render(); }
+    static void changed() {
+        for (HandsetPanelControl c : observers) c.render();
+        for (Runnable r : new java.util.ArrayList<>(listeners)) r.run();
+    }
 
     private final Context context;
     private final TextView button, detail;

@@ -146,6 +146,9 @@ final class HandsetBlackoutWindow {
             // already targeted display 0; check the actual View display as soon as attached.
             if ((view.isAttachedToWindow() && !phoneWindow(view)) || !eligible(id)) { close(); return false; }
             shown = true;
+            if (DockService.dockPreferences(app).getBoolean(DockService.PREF_BLACKOUT_MIN_BRIGHTNESS, true)) {
+                SystemBridgeClient.setScreenDim(app, external, true);
+            }
             renewBars(); // Synchronous attach; otherwise onAttachedToWindow handles first send.
             main.postDelayed(audit, 500);
             return true;
@@ -164,6 +167,7 @@ final class HandsetBlackoutWindow {
         if (external > PHONE) {
             try { sendBars(false, SystemClock.elapsedRealtime()); }
             catch (RuntimeException unavailable) { /* Best effort; SystemUI's lease bounds failure. */ }
+            SystemBridgeClient.setScreenDim(app, external, false);
         }
         external = Display.INVALID_DISPLAY;
         lastIssued = -1;

@@ -2,6 +2,8 @@
     <permission android:name="io.mikudream.nativedesk.permission.QUERY_DESKTOP" android:protectionLevel="signature" />
     <uses-permission android:name="io.mikudream.nativedesk.permission.QUERY_DESKTOP" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -20,8 +22,41 @@
         <activity android:name=".DesktopActivity" android:exported="true" android:resizeableActivity="true" android:taskAffinity="io.mikudream.nativedesk.external" android:excludeFromRecents="true">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.SECONDARY_HOME" /><category android:name="android.intent.category.DEFAULT" /></intent-filter>
         </activity>
+        <activity android:name=".TouchpadActivity" android:exported="false" android:windowSoftInputMode="adjustResize|stateHidden" />
         <service android:name=".DockService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-visible app shortcuts on an active external desktop display" />
         </service>
+        <receiver android:name=".ControlReceiver" android:exported="true" android:permission="io.mikudream.nativedesk.permission.QUERY_DESKTOP">
+            <intent-filter>
+                <action android:name="io.mikudream.nativedesk.ACTION_OPEN_DESKTOP" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_BLACKOUT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_OPEN_TOUCHPAD" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_DOCK" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_DASHBOARD" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_SPLIT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_SPLIT_RATIO" />
+                <action android:name="io.mikudream.nativedesk.ACTION_SWAP_SPLIT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_EXIT_SPLIT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_STOP_DOCK" />
+                <action android:name="io.mikudream.nativedesk.ACTION_SWITCH_INPUT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_LAUNCH_APP" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".ControlReceiver$Internal" android:exported="false">
+            <intent-filter>
+                <action android:name="io.mikudream.nativedesk.ACTION_OPEN_DESKTOP" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_BLACKOUT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_OPEN_TOUCHPAD" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_DOCK" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_DASHBOARD" />
+                <action android:name="io.mikudream.nativedesk.ACTION_TOGGLE_SPLIT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_SPLIT_RATIO" />
+                <action android:name="io.mikudream.nativedesk.ACTION_SWAP_SPLIT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_EXIT_SPLIT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_STOP_DOCK" />
+                <action android:name="io.mikudream.nativedesk.ACTION_SWITCH_INPUT" />
+                <action android:name="io.mikudream.nativedesk.ACTION_LAUNCH_APP" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

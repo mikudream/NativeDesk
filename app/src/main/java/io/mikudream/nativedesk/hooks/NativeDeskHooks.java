@@ -86,5 +86,8 @@ public final class NativeDeskHooks implements IXposedHookLoadPackage {
     static void safe(String part, Runnable install) {
         try { install.run(); } catch (Throwable t) { log("skip " + part + ": " + t); }
     }
-    static void log(String msg) { XposedBridge.log("NativeDesk: " + msg); }
+    static void log(String msg) {
+        XposedBridge.log("NativeDesk: " + msg);
+        try { android.util.Log.i("NativeDesk", msg); } catch (Throwable ignored) {}
+    }
 }
