@@ -50,6 +50,7 @@ final class DesktopQuery {
     private static final String SET_WINDOWING = APP + ".SET_TASK_WINDOWING";
     private static final String FOCUS_DISPLAY = APP + ".FOCUS_EXTERNAL_DISPLAY";
     private static final String TILE_PAIR = APP + ".TILE_EXTERNAL_PAIR";
+    private static final String ASSIGN_SPLIT = APP + ".ASSIGN_SPLIT_SLOT";
     private static final String SPLIT_RATIO = APP + ".UPDATE_SPLIT_RATIO";
     private static final String SPLIT_SWAP = APP + ".SWAP_SPLIT_PAIR";
     private static final String EXIT_PAIR = APP + ".EXIT_EXTERNAL_PAIR";
@@ -85,7 +86,7 @@ final class DesktopQuery {
                     Context system = (Context) XposedHelpers.getObjectField(atm, "mContext");
                     IntentFilter filter = new IntentFilter(LIST); filter.addAction(FOCUS); filter.addAction(CLOSE);
                     filter.addAction(SET_WINDOWING); filter.addAction(FOCUS_DISPLAY);
-                    filter.addAction(TILE_PAIR); filter.addAction(SPLIT_RATIO); filter.addAction(SPLIT_SWAP);
+                    filter.addAction(TILE_PAIR); filter.addAction(ASSIGN_SPLIT); filter.addAction(SPLIT_RATIO); filter.addAction(SPLIT_SWAP);
                     filter.addAction(EXIT_PAIR); filter.addAction(SPLIT_STATE);
                     filter.addAction(SNAPSHOT); filter.addAction(SET_COMPAT); filter.addAction(RESET_COMPAT);
                     filter.addAction(SWITCH_INPUT);
@@ -145,10 +146,11 @@ final class DesktopQuery {
                 if(client!=null && !"dock".equals(client))return;
                 HashMap<String,Selection> choices=client==null?panelChoices:dockChoices;
                 boolean close = CLOSE.equals(act), setWin = SET_WINDOWING.equals(act), focusDisplay = FOCUS_DISPLAY.equals(act);
-                boolean tilePair = TILE_PAIR.equals(act), splitRatio = SPLIT_RATIO.equals(act), splitSwap = SPLIT_SWAP.equals(act);
+                boolean tilePair = TILE_PAIR.equals(act), assignSplit = ASSIGN_SPLIT.equals(act);
+                boolean splitRatio = SPLIT_RATIO.equals(act), splitSwap = SPLIT_SWAP.equals(act);
                 boolean exitPair = EXIT_PAIR.equals(act), splitState = SPLIT_STATE.equals(act);
                 boolean snapshot = SNAPSHOT.equals(act), switchInput = SWITCH_INPUT.equals(act);
-                if (!list && !close && !setWin && !focusDisplay && !tilePair && !splitRatio && !splitSwap
+                if (!list && !close && !setWin && !focusDisplay && !tilePair && !assignSplit && !splitRatio && !splitSwap
                         && !exitPair && !splitState && !snapshot && !switchInput && !FOCUS.equals(act)) return;
 
                 int id = i.getIntExtra("displayId", -1);
@@ -160,6 +162,11 @@ final class DesktopQuery {
 
                 int snapTid = -1;
                 Rect snapBounds = null;
+                int detachedTid = -1;
+                Bundle listOut = null;
+                int pairT0 = -1, pairT1 = -1;
+                String pairPkg0 = "", pairPkg1 = "";
+                boolean doSplitAction = splitState || assignSplit || splitRatio || splitSwap || exitPair || tilePair;
                 synchronized (lock) {
                     Object root = XposedHelpers.getObjectField(atm, "mRootWindowContainer");
                     if (user != XposedHelpers.getIntField(root, "mCurrentUser")) return;
@@ -183,105 +190,122 @@ final class DesktopQuery {
                         setResult(Activity.RESULT_OK, null, b);
                         return;
                     }
-                    if (splitState) {
-                        setResult(Activity.RESULT_OK, null, tiled.stateBundle(root, dc, user, id));
-                        return;
-                    }
-                    if (splitRatio) {
-                        if (tiled.updateRatio(root, dc, user, id, i.getIntExtra("ratioPct", 50))) setResultCode(Activity.RESULT_OK);
-                        return;
-                    }
-                    if (splitSwap) {
-                        if (tiled.swap(root, dc, user, id)) setResultCode(Activity.RESULT_OK);
-                        return;
-                    }
-                    if (exitPair) {
-                        if (tiled.exit(root, dc, user, id)) setResultCode(Activity.RESULT_OK);
-                        return;
-                    }
-                    int attached = XposedHelpers.getStaticIntField(root.getClass(), "MATCH_ATTACHED_TASK_ONLY");
                     if (tilePair) {
                         Selection s0 = choices.get(i.getStringExtra("handle0"));
                         Selection s1 = choices.get(i.getStringExtra("handle1"));
-                        if (s0 == null || s1 == null || s0.taskId == s1.taskId) { tiled.logPreflightFailure(); return; }
+                        if (s0 == null || s1 == null || s0.taskId == s1.taskId) return;
                         long now = SystemClock.elapsedRealtime();
                         if (s0.user != user || s0.id != id || s0.display.get() != dc || now >= s0.until
                                 || s1.user != user || s1.id != id || s1.display.get() != dc || now >= s1.until) {
-                            tiled.logPreflightFailure(); return;
-                        }
-                        try {
-                            tiled.begin(this, uc, root, dc, lock, s0, s1, i.getIntExtra("ratioPct", 50));
-                        } catch (Throwable rejected) {
-                            tiled.logPreflightFailure();
-                        }
-                        return;
-                    }
-                    if (list) {
-                        choices.clear();
-                        Object topActivity = topRunning(dc);
-                        int focusedIndex = -1;
-                        ArrayList<String> handles = new ArrayList<>(), packages = new ArrayList<>();
-                        ArrayList<Integer> windowModes = new ArrayList<>(), taskIds = new ArrayList<>();
-                        for (Object row : running) {
-                            if (handles.size() >= LIMIT) break;
-                            if (XposedHelpers.getIntField(row,"userId") != user || XposedHelpers.getIntField(row,"displayId") != id) continue;
-                            int tid = XposedHelpers.getIntField(row,"taskId");
-                            Object t = XposedHelpers.callMethod(root,"anyTaskForId",tid,attached);
-                            Object a = liveActivity(t,dc,user);
-                            if (a == null) continue;
-                            ComponentName component = (ComponentName) XposedHelpers.getObjectField(a,"mActivityComponent");
-                            if (component == null || APP.equals(component.getPackageName())) continue;
-                            if (focusedIndex < 0 && topActivity != null && (topActivity == a || XposedHelpers.callMethod(topActivity, "getTask") == t)) {
-                                focusedIndex = handles.size();
-                            }
-                            int winMode = 0;
-                            try { winMode = (Integer) XposedHelpers.callMethod(t, "getWindowingMode"); } catch (Throwable ignored) {}
-                            String h = UUID.randomUUID().toString();
-                            choices.put(h,new Selection(t,a,dc,user,id,tid));
-                            handles.add(h); packages.add(component.getPackageName()); windowModes.add(winMode); taskIds.add(tid);
-                        }
-                        Bundle out = new Bundle(); out.putStringArrayList("handles",handles); out.putStringArrayList("packages",packages);
-                        out.putIntegerArrayList("windowModes", windowModes); out.putIntegerArrayList("taskIds", taskIds);
-                        out.putInt("focusedIndex", focusedIndex);
-                        out.putBundle("splitState", tiled.stateBundle(root, dc, user, id));
-                        setResult(Activity.RESULT_OK,null,out);
-                    } else if (snapshot) {
-                        Selection choice = choices.get(i.getStringExtra("handle"));
-                        if (choice == null || choice.user != user || choice.id != id || choice.display.get() != dc
-                                || SystemClock.elapsedRealtime() >= choice.until) return;
-                        Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
-                        if (t == null || choice.task.get() != t) return;
-                        Object a = liveActivity(t,dc,user);
-                        if (a == null || choice.activity.get() != a) return;
-                        snapTid = choice.taskId;
-                        try { snapBounds = new Rect((Rect) XposedHelpers.callMethod(t, "getBounds")); } catch (Throwable ignored) {}
-                    } else {
-                        Selection choice = choices.remove(i.getStringExtra("handle"));
-                        if (choice == null || choice.user != user || choice.id != id || choice.display.get() != dc
-                                || SystemClock.elapsedRealtime() >= choice.until) return;
-                        Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
-                        if (t == null || choice.task.get() != t) return;
-                        Object a = liveActivity(t,dc,user);
-                        if (a == null || choice.activity.get() != a) return;
-                        if (close) {
-                            if (closeSelected(root, attached, choice.taskId, t, dc, user)) setResultCode(Activity.RESULT_OK);
                             return;
                         }
-                        if (setWin) {
-                            int mode = i.getIntExtra("windowingMode", 1);
-                            if ((mode == 1 || mode == 5) && setTaskWindowing(choice.taskId, t, a, dc, mode)) {
+                        ComponentName c0 = s0.activity.get() == null ? null : (ComponentName) XposedHelpers.getObjectField(s0.activity.get(), "mActivityComponent");
+                        ComponentName c1 = s1.activity.get() == null ? null : (ComponentName) XposedHelpers.getObjectField(s1.activity.get(), "mActivityComponent");
+                        if (c0 == null || c1 == null) return;
+                        pairT0 = s0.taskId; pairPkg0 = c0.getPackageName();
+                        pairT1 = s1.taskId; pairPkg1 = c1.getPackageName();
+                    } else if (!doSplitAction) {
+                        int attached = XposedHelpers.getStaticIntField(root.getClass(), "MATCH_ATTACHED_TASK_ONLY");
+                        if (list) {
+                            choices.clear();
+                            Object topActivity = topRunning(dc);
+                            int focusedIndex = -1;
+                            ArrayList<String> handles = new ArrayList<>(), packages = new ArrayList<>();
+                            ArrayList<Integer> windowModes = new ArrayList<>(), taskIds = new ArrayList<>();
+                            for (Object row : running) {
+                                if (handles.size() >= LIMIT) break;
+                                if (XposedHelpers.getIntField(row,"userId") != user || XposedHelpers.getIntField(row,"displayId") != id) continue;
+                                int tid = XposedHelpers.getIntField(row,"taskId");
+                                Object t = XposedHelpers.callMethod(root,"anyTaskForId",tid,attached);
+                                Object a = liveActivity(t,dc,user);
+                                if (a == null) continue;
+                                ComponentName component = (ComponentName) XposedHelpers.getObjectField(a,"mActivityComponent");
+                                if (component == null || APP.equals(component.getPackageName())) continue;
+                                if (focusedIndex < 0 && topActivity != null && (topActivity == a || XposedHelpers.callMethod(topActivity, "getTask") == t)) {
+                                    focusedIndex = handles.size();
+                                }
+                                int winMode = 0;
+                                try { winMode = (Integer) XposedHelpers.callMethod(t, "getWindowingMode"); } catch (Throwable ignored) {}
+                                String h = UUID.randomUUID().toString();
+                                choices.put(h,new Selection(t,a,dc,user,id,tid));
+                                handles.add(h); packages.add(component.getPackageName()); windowModes.add(winMode); taskIds.add(tid);
+                            }
+                            listOut = new Bundle(); listOut.putStringArrayList("handles",handles); listOut.putStringArrayList("packages",packages);
+                            listOut.putIntegerArrayList("windowModes", windowModes); listOut.putIntegerArrayList("taskIds", taskIds);
+                            listOut.putInt("focusedIndex", focusedIndex);
+                        } else if (snapshot) {
+                            Selection choice = choices.get(i.getStringExtra("handle"));
+                            if (choice == null || choice.user != user || choice.id != id || choice.display.get() != dc
+                                    || SystemClock.elapsedRealtime() >= choice.until) return;
+                            Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
+                            if (t == null || choice.task.get() != t) return;
+                            Object a = liveActivity(t,dc,user);
+                            if (a == null || choice.activity.get() != a) return;
+                            snapTid = choice.taskId;
+                            try { snapBounds = new Rect((Rect) XposedHelpers.callMethod(t, "getBounds")); } catch (Throwable ignored) {}
+                        } else {
+                            Selection choice = choices.remove(i.getStringExtra("handle"));
+                            if (choice == null || choice.user != user || choice.id != id || choice.display.get() != dc
+                                    || SystemClock.elapsedRealtime() >= choice.until) return;
+                            Object t = XposedHelpers.callMethod(root,"anyTaskForId",choice.taskId,attached);
+                            if (t == null || choice.task.get() != t) return;
+                            Object a = liveActivity(t,dc,user);
+                            if (a == null || choice.activity.get() != a) return;
+                            if (close) {
+                                if (closeSelected(root, attached, choice.taskId, t, dc, user)) {
+                                    detachedTid = choice.taskId;
+                                    setResultCode(Activity.RESULT_OK);
+                                }
+                            } else if (setWin) {
+                                int mode = i.getIntExtra("windowingMode", 1);
+                                if ((mode == 1 || mode == 5) && setTaskWindowing(choice.taskId, t, a, dc, mode)) {
+                                    detachedTid = choice.taskId;
+                                    setResultCode(Activity.RESULT_OK);
+                                }
+                            } else {
+                                if (!Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"))) return;
+                                // Reentrant under the same global task/display lock. No launch, reparent, recents or fallback.
+                                XposedHelpers.callMethod(atm,"setFocusedTask",choice.taskId,a);
+                                // Acknowledges the scoped request, not completion of an asynchronous transition.
                                 setResultCode(Activity.RESULT_OK);
                             }
-                            return;
                         }
-                        if (!Boolean.TRUE.equals(XposedHelpers.callMethod(t,"isTopActivityFocusable"))) return;
-                        // Reentrant under the same global task/display lock. No launch, reparent, recents or fallback.
-                        XposedHelpers.callMethod(atm,"setFocusedTask",choice.taskId,a);
-                        // Acknowledges the scoped request, not completion of an asynchronous transition.
-                        setResultCode(Activity.RESULT_OK);
                     }
                 }
-                if (snapshot && snapTid > 0) {
+                if (detachedTid > 0) {
+                    tiled.detachTask(id, user, detachedTid);
+                }
+                if (list && listOut != null) {
+                    listOut.putBundle("splitState", tiled.stateBundle(user, id));
+                    setResult(Activity.RESULT_OK, null, listOut);
+                } else if (splitState) {
+                    setResult(Activity.RESULT_OK, null, tiled.stateBundle(user, id));
+                } else if (tilePair) {
+                    if (tiled.tilePair(id, user, pairT0, pairPkg0, pairT1, pairPkg1, i.getIntExtra("ratioPct", 50))) {
+                        setResult(Activity.RESULT_OK, null, tiled.stateBundle(user, id));
+                    }
+                } else if (assignSplit) {
+                    int slot = i.getIntExtra("slot", -1);
+                    String pkg = i.getStringExtra("pkg");
+                    String cls = i.getStringExtra("cls");
+                    int tid = i.getIntExtra("taskId", -1);
+                    int ratioPct = i.getIntExtra("ratioPct", 50);
+                    if (tiled.assignSlot(uc, id, user, slot, tid, pkg, cls, ratioPct)) {
+                        setResult(Activity.RESULT_OK, null, tiled.stateBundle(user, id));
+                    }
+                } else if (splitRatio) {
+                    if (tiled.updateRatio(id, user, i.getIntExtra("ratioPct", 50))) {
+                        setResult(Activity.RESULT_OK, null, tiled.stateBundle(user, id));
+                    }
+                } else if (splitSwap) {
+                    if (tiled.swap(id, user)) {
+                        setResult(Activity.RESULT_OK, null, tiled.stateBundle(user, id));
+                    }
+                } else if (exitPair) {
+                    if (tiled.exit(id, user)) {
+                        setResult(Activity.RESULT_OK, null, tiled.stateBundle(user, id));
+                    }
+                } else if (snapshot && snapTid > 0) {
                     Bundle snapOut = captureTaskSnapshot(atm, snapTid, snapBounds);
                     if (snapOut != null) setResult(Activity.RESULT_OK, null, snapOut);
                 }

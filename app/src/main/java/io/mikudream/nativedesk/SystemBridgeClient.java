@@ -44,7 +44,7 @@ final class SystemBridgeClient {
     static final class SplitState {
         boolean active, portrait;
         int ratioPct = 50, slot0TaskId, slot1TaskId;
-        String slot0Pkg = "", slot1Pkg = "";
+        String slot0Pkg = "", slot1Pkg = "", lastError = "";
 
         static SplitState fromBundle(Bundle b) {
             SplitState s = new SplitState();
@@ -56,6 +56,7 @@ final class SystemBridgeClient {
             s.slot1TaskId = b.getInt("slot1TaskId", 0);
             s.slot0Pkg = b.getString("slot0Pkg", "");
             s.slot1Pkg = b.getString("slot1Pkg", "");
+            s.lastError = b.getString("lastError", "");
             return s;
         }
     }
@@ -173,6 +174,19 @@ final class SystemBridgeClient {
             i.putExtra("displayId", displayId);
             i.putExtra("handle0", handle0);
             i.putExtra("handle1", handle1);
+            i.putExtra("ratioPct", ratioPct);
+        }, (ok, b) -> { if (cb != null) cb.accept(ok); });
+    }
+
+    static void assignSplitSlot(Context ctx, int displayId, int slot, String pkg, String cls, int taskId,
+                                int ratioPct, Consumer<Boolean> cb) {
+        send(ctx, SYS, "ASSIGN_SPLIT_SLOT", i -> {
+            i.putExtra("client", "dock");
+            i.putExtra("displayId", displayId);
+            i.putExtra("slot", slot);
+            i.putExtra("pkg", pkg);
+            if (cls != null && !cls.isEmpty()) i.putExtra("cls", cls);
+            if (taskId > 0) i.putExtra("taskId", taskId);
             i.putExtra("ratioPct", ratioPct);
         }, (ok, b) -> { if (cb != null) cb.accept(ok); });
     }

@@ -1402,7 +1402,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
             ) {
-                items(filteredAppRows, key = { it.entry.pkg }) { row ->
+                items(filteredAppRows, key = { it.entry.component.flattenToString() }) { row ->
                     val badgeColor = when (row.mode) {
                         AppModeStore.MODE_LAND_FULL -> Color(0xFF0284C7)
                         AppModeStore.MODE_PORT_COMPAT -> Color(0xFFD97706)

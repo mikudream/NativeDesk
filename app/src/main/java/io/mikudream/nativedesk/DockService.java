@@ -220,6 +220,16 @@ public final class DockService extends Service implements DisplayManager.Display
         return svc != null && svc.mounted && svc.splitState.active;
     }
 
+    static int getEmptySplitSlotStatic() {
+        DockService svc = activeInstance;
+        if (svc == null || !svc.mounted || !svc.splitState.active) return -1;
+        boolean has0 = svc.splitState.slot0Pkg != null && !svc.splitState.slot0Pkg.isEmpty();
+        boolean has1 = svc.splitState.slot1Pkg != null && !svc.splitState.slot1Pkg.isEmpty();
+        if (has0 && !has1) return 1;
+        if (!has0 && has1) return 0;
+        return -1;
+    }
+
     static boolean isDashboardOpenStatic() {
         DockService svc = activeInstance;
         return svc != null && svc.mounted && svc.dashboardOpen;
@@ -305,9 +315,15 @@ public final class DockService extends Service implements DisplayManager.Display
     static void assignSplitFromUi(Context ctx, int slot, ComponentName component) {
         DockService svc = activeInstance;
         if (svc == null || !svc.mounted || component == null) return;
-        Display d = svc.target();
-        if (d == null || !NativeDesktopBackend.launchApp(ctx, d, component, AppModeStore.MODE_FREEFORM)) return;
-        svc.main.postDelayed(() -> svc.pairLaunchedPkgIntoSlot(slot, component.getPackageName()), 380L);
+        int ratio = svc.splitState.active && svc.splitState.ratioPct >= 25 && svc.splitState.ratioPct <= 75
+                ? svc.splitState.ratioPct : 50;
+        SystemBridgeClient.assignSplitSlot(svc, svc.id, slot, component.getPackageName(),
+                component.getClassName(), -1, ratio, ok -> {
+                    if (!Boolean.TRUE.equals(ok)) {
+                        Toast.makeText(svc, "无法将应用放入分屏槽位", Toast.LENGTH_SHORT).show();
+                    }
+                    svc.syncSplitStateFromServer();
+                });
     }
 
     static void updateCursor(int displayId, float x, float y, boolean pressing) {
@@ -746,6 +762,10 @@ public final class DockService extends Service implements DisplayManager.Display
             startSplitPair(tasks.get(0), tasks.get(1), 50);
             return;
         }
+        if (tasks != null && tasks.size() == 1) {
+            assignSplitSlot(0, tasks.get(0));
+            return;
+        }
         if (!mounted || id <= 0) return;
         Intent i = new Intent("io.mikudream.nativedesk.LIST_EXTERNAL_TASKS")
                 .setPackage("android").putExtra("client", "dock").putExtra("displayId", id)
@@ -754,76 +774,49 @@ public final class DockService extends Service implements DisplayManager.Display
             @Override public void onReceive(Context c, Intent ignored) {
                 if (!mounted) return;
                 if (getResultCode() != Activity.RESULT_OK) {
-                    Toast.makeText(DockService.this, "请先在外屏至少打开两个应用再启用分屏", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(DockService.this, "请先在外屏打开至少一个应用再启用分屏", Toast.LENGTH_SHORT).show();
                     return;
                 }
                 Bundle b = getResultExtras(false);
                 ArrayList<String> handles = b != null ? b.getStringArrayList("handles") : null;
-                if (handles == null || handles.size() < 2) {
-                    Toast.makeText(DockService.this, "请先在外屏至少打开两个应用再启用分屏", Toast.LENGTH_SHORT).show();
+                ArrayList<String> pkgs = b != null ? b.getStringArrayList("packages") : null;
+                ArrayList<Integer> tids = b != null ? b.getIntegerArrayList("taskIds") : null;
+                if (handles == null || handles.isEmpty()) {
+                    Toast.makeText(DockService.this, "请先在外屏打开至少一个应用再启用分屏", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                SystemBridgeClient.tilePair(DockService.this, id, handles.get(0), handles.get(1), 50, ok -> {
-                    if (!ok) Toast.makeText(DockService.this, "当前窗口不支持分屏（可能不可调整大小）", Toast.LENGTH_SHORT).show();
-                    syncSplitStateFromServer();
-                });
+                if (handles.size() >= 2) {
+                    SystemBridgeClient.tilePair(DockService.this, id, handles.get(0), handles.get(1), 50, ok -> {
+                        if (!ok) Toast.makeText(DockService.this, "当前窗口不支持分屏（可能不可调整大小）", Toast.LENGTH_SHORT).show();
+                        syncSplitStateFromServer();
+                    });
+                } else if (pkgs != null && !pkgs.isEmpty()) {
+                    int tid = (tids != null && !tids.isEmpty() && tids.get(0) != null) ? tids.get(0) : -1;
+                    SystemBridgeClient.assignSplitSlot(DockService.this, id, 0, pkgs.get(0), null, tid, 50, ok -> {
+                        if (!ok) Toast.makeText(DockService.this, "当前窗口不支持分屏", Toast.LENGTH_SHORT).show();
+                        syncSplitStateFromServer();
+                    });
+                }
             }
         }, main, Activity.RESULT_CANCELED, null, null);
     }
 
     private void assignSplitSlot(int slot, DockTaskBubble.TaskInfo chosen) {
-        if (runningApps == null || chosen == null) return;
-        List<DockTaskBubble.TaskInfo> tasks = runningApps.snapshotTasks();
+        if (!mounted || id <= 0 || chosen == null) return;
         if (splitState.active) {
             if ((slot == 0 && chosen.taskId == splitState.slot1TaskId) || (slot == 1 && chosen.taskId == splitState.slot0TaskId)) {
                 performSplitSwap();
                 return;
             }
         }
-        DockTaskBubble.TaskInfo partner = null;
-        int wantPartnerTid = slot == 0 ? splitState.slot1TaskId : splitState.slot0TaskId;
-        for (DockTaskBubble.TaskInfo t : tasks) {
-            if (t.taskId != chosen.taskId && (wantPartnerTid <= 0 || t.taskId == wantPartnerTid)) { partner = t; break; }
-        }
-        if (partner == null) {
-            for (DockTaskBubble.TaskInfo t : tasks) if (t.taskId != chosen.taskId) { partner = t; break; }
-        }
-        if (partner == null) {
-            Toast.makeText(this, "需要至少两个正在运行的外屏应用才能分屏", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        DockTaskBubble.TaskInfo s0 = slot == 0 ? chosen : partner;
-        DockTaskBubble.TaskInfo s1 = slot == 0 ? partner : chosen;
-        startSplitPair(s0, s1, splitState.active ? splitState.ratioPct : 50);
-    }
-
-    private void pairLaunchedPkgIntoSlot(int slot, String pkg) {
-        if (!mounted || id <= 0) return;
-        Intent i = new Intent("io.mikudream.nativedesk.LIST_EXTERNAL_TASKS")
-                .setPackage("android").putExtra("client", "dock").putExtra("displayId", id)
-                .putExtra("issued", SystemClock.elapsedRealtime());
-        sendOrderedBroadcast(i, null, new BroadcastReceiver() {
-            @Override public void onReceive(Context c, Intent ignored) {
-                if (getResultCode() != Activity.RESULT_OK) return;
-                Bundle b = getResultExtras(false);
-                if (b == null) return;
-                ArrayList<String> pkgs = b.getStringArrayList("packages");
-                ArrayList<String> handles = b.getStringArrayList("handles");
-                if (pkgs == null || handles == null || pkgs.size() < 2) {
-                    Toast.makeText(DockService.this, "请再打开另一个应用后在 Dock 长按或控制中心开启分屏", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                int chosenIdx = pkgs.indexOf(pkg);
-                if (chosenIdx < 0) chosenIdx = 0;
-                int otherIdx = chosenIdx == 0 ? 1 : 0;
-                String h0 = slot == 0 ? handles.get(chosenIdx) : handles.get(otherIdx);
-                String h1 = slot == 0 ? handles.get(otherIdx) : handles.get(chosenIdx);
-                SystemBridgeClient.tilePair(DockService.this, id, h0, h1, 50, ok -> {
-                    if (!ok) Toast.makeText(DockService.this, "该应用不支持系统分屏平铺", Toast.LENGTH_SHORT).show();
-                    syncSplitStateFromServer();
-                });
+        int ratio = splitState.active && splitState.ratioPct >= 25 && splitState.ratioPct <= 75
+                ? splitState.ratioPct : 50;
+        SystemBridgeClient.assignSplitSlot(this, id, slot, chosen.pkg, null, chosen.taskId, ratio, ok -> {
+            if (!Boolean.TRUE.equals(ok)) {
+                Toast.makeText(this, "当前窗口不支持分屏平铺", Toast.LENGTH_SHORT).show();
             }
-        }, main, Activity.RESULT_CANCELED, null, null);
+            syncSplitStateFromServer();
+        });
     }
 
     private void startSplitPair(DockTaskBubble.TaskInfo s0, DockTaskBubble.TaskInfo s1, int ratioPct) {

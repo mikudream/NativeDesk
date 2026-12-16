@@ -443,7 +443,15 @@ class DesktopActivity : ComponentActivity(), DisplayManager.DisplayListener {
     }
 
     private fun launchApp(entry: AppSearchHelper.AppEntry, overrideMode: Int) {
-        if (onTarget() && !launchApp(this, display, entry.component, overrideMode)) {
+        if (!onTarget()) return
+        if (overrideMode < 0) {
+            val emptySlot = DockService.getEmptySplitSlotStatic()
+            if (emptySlot == 0 || emptySlot == 1) {
+                DockService.assignSplitFromUi(this, emptySlot, entry.component)
+                return
+            }
+        }
+        if (!launchApp(this, display, entry.component, overrideMode)) {
             Toast.makeText(this, "无法在外屏打开该应用", Toast.LENGTH_SHORT).show()
         }
     }
@@ -679,7 +687,7 @@ class DesktopActivity : ComponentActivity(), DisplayManager.DisplayListener {
                                         horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 8.dp),
                                         modifier = Modifier.weight(1f).fillMaxWidth(),
                                     ) {
-                                        items(filteredApps, key = { it.entry.pkg }) { item ->
+                                        items(filteredApps, key = { it.entry.component.flattenToString() }) { item ->
                                             DesktopAppCard(
                                                 item = item,
                                                 compact = compact,
@@ -741,7 +749,7 @@ class DesktopActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 .clip(RoundedCornerShape(14.dp))
                 .background(Color.White.copy(alpha = highlightAlpha))
                 .hoverable(interaction)
-                .pointerInput(item.entry.pkg) {
+                .pointerInput(item.entry.component.flattenToString()) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
@@ -918,7 +926,7 @@ class DesktopActivity : ComponentActivity(), DisplayManager.DisplayListener {
                         .fillMaxWidth()
                         .heightIn(max = 360.dp),
                 ) {
-                    items(sorted, key = { it.entry.pkg }) { item ->
+                    items(sorted, key = { it.entry.component.flattenToString() }) { item ->
                         val mode = AppModeStore.getMode(this@DesktopActivity, item.entry.pkg)
                         BasicComponent(
                             title = item.entry.label,
