@@ -191,6 +191,7 @@ class DesktopActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 ) { handleDesktopBack() }
             }
         }
+        DpxBridge.init(this)
         refreshHeader()
 
         setContent {

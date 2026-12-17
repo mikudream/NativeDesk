@@ -2,12 +2,15 @@ package io.mikudream.nativedesk.hooks;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.ActivityOptions;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.os.UserHandle;
 import android.provider.Settings;
@@ -511,20 +514,24 @@ final class DesktopQuery {
     }
     // In mirror/pending mode the ROM can omit the output from CATEGORY_PRESENTATION.
     // Enumerate public physical connectors only, never iterate disconnected preference records.
-    private static Bundle monitorList(DisplayManager dm) {
+    private static Bundle monitorList(Context uc, DisplayManager dm) {
         Display[] displays;
         try { displays=dm.getDisplays((String)XposedHelpers.getStaticObjectField(DisplayManager.class,"DISPLAY_CATEGORY_ALL_INCLUDING_DISABLED")); }
         catch(Throwable noHiddenCategory){displays=dm.getDisplays();}
-        ArrayList<Integer> ids=new ArrayList<>(), prefs=new ArrayList<>(); ArrayList<String> keys=new ArrayList<>(), names=new ArrayList<>();
+        ArrayList<Integer> ids=new ArrayList<>(), prefs=new ArrayList<>(), states=new ArrayList<>();
+        ArrayList<String> keys=new ArrayList<>(), names=new ArrayList<>();
         for(Display d:displays){
             if(!physicalMonitor(d))continue;
             String uid=(String)XposedHelpers.callMethod(d,"getUniqueId"); if(keys.contains(uid))continue;
             int pref=(Integer)XposedHelpers.callMethod(dm,"getExternalDisplayConnectionPreference",uid);
             if(pref<0||pref>2)continue;
-            ids.add(d.getDisplayId());keys.add(uid);names.add(d.getName());prefs.add(pref);
+            ids.add(d.getDisplayId());keys.add(uid);names.add(d.getName());prefs.add(pref);states.add(d.getState());
         }
+        int mirrorSetting = Settings.Secure.getInt(uc.getContentResolver(), "mirror_built_in_display", -1);
         Bundle b=new Bundle(); b.putIntArray("displayIds",ids.stream().mapToInt(Integer::intValue).toArray());
         b.putIntArray("preferences",prefs.stream().mapToInt(Integer::intValue).toArray());
+        b.putIntArray("states",states.stream().mapToInt(Integer::intValue).toArray());
+        b.putInt("mirrorSetting",mirrorSetting);
         b.putStringArray("names",names.toArray(new String[0])); b.putStringArray("uniqueIds",keys.toArray(new String[0]));return b;
     }
 
@@ -549,9 +556,10 @@ final class DesktopQuery {
                                 if (i == null || !UI.equals(i.getPackage())) return;
                                 boolean query = (APP + ".QUERY_MONITOR").equals(i.getAction());
                                 boolean reset = (APP + ".RESET_MONITOR").equals(i.getAction());
+                                boolean setMode = (APP + ".SET_MONITOR_MODE").equals(i.getAction());
                                 boolean back = BACK.equals(i.getAction());
                                 boolean list = (APP+".LIST_MODE_MONITORS").equals(i.getAction());
-                                if (!list && !query && !reset && !back && !ACTION.equals(i.getAction())) return;
+                                if (!list && !query && !reset && !setMode && !back && !ACTION.equals(i.getAction())) return;
                                 int id = i.getIntExtra("displayId", -1);
                                 if (!list && id <= 0) return;
                                 int current = (Integer)XposedHelpers.callStaticMethod(ActivityManager.class, "getCurrentUser");
@@ -561,16 +569,16 @@ final class DesktopQuery {
                                 Context uc = (Context)XposedHelpers.callMethod(c, "createContextAsUser", user, 0);
                                 DisplayManager dm = uc.getSystemService(DisplayManager.class);
                                 if(dm==null)return;
-                                if(list || reset){
+                                if(list || reset || setMode){
                                     long age=SystemClock.elapsedRealtime()-i.getLongExtra("issued",-10000);
                                     android.app.KeyguardManager kg=uc.getSystemService(android.app.KeyguardManager.class);
                                     if(age<0 || age>5000 || kg==null || kg.isDeviceLocked() || kg.isKeyguardLocked())return;
                                 }
-                                if(list){setResult(Activity.RESULT_OK,null,monitorList(dm));return;}
+                                if(list){setResult(Activity.RESULT_OK,null,monitorList(uc, dm));return;}
                                 Display d=dm.getDisplay(id);
                                 if(!physicalMonitor(d) || d.getDisplayId()!=id) return;
-                                if(!query && !reset && (d.getFlags() & Display.FLAG_PRESENTATION)==0)return;
-                                if (query || reset) {
+                                if(!query && !reset && !setMode && (d.getFlags() & Display.FLAG_PRESENTATION)==0)return;
+                                if (query || reset || setMode) {
                                     String uid=(String)XposedHelpers.callMethod(d,"getUniqueId");
                                     if(uid==null || uid.isEmpty()) return;
                                     int pref=(Integer)XposedHelpers.callMethod(dm,"getExternalDisplayConnectionPreference",uid);
@@ -580,6 +588,39 @@ final class DesktopQuery {
                                         if (pref!=0) XposedHelpers.callMethod(dm,"setExternalDisplayConnectionPreference",uid,0);
                                         pref=(Integer)XposedHelpers.callMethod(dm,"getExternalDisplayConnectionPreference",uid);
                                         if (pref!=0) return;
+                                    } else if (setMode) {
+                                        if (!uid.equals(i.getStringExtra("uniqueId"))) return;
+                                        int mode = i.getIntExtra("mode", -1);
+                                        if (mode < 0 || mode > 2) return;
+                                        boolean remember = i.getBooleanExtra("remember", true);
+                                        int targetPref = (mode == 0 || !remember) ? 0 : mode;
+                                        XposedHelpers.callMethod(dm, "setExternalDisplayConnectionPreference", uid, targetPref);
+                                        pref = (Integer)XposedHelpers.callMethod(dm, "getExternalDisplayConnectionPreference", uid);
+                                        if (pref != targetPref) return;
+                                        if (mode == 1) {
+                                            Settings.Secure.putInt(uc.getContentResolver(), "mirror_built_in_display", 0);
+                                            try { XposedHelpers.callMethod(dm, "enableConnectedDisplay", id); } catch (Throwable ignored) {}
+                                            new Handler(Looper.getMainLooper()).postDelayed(() -> NativeDeskHooks.safe("mode desktop launch", () -> {
+                                                if ((Integer) XposedHelpers.callStaticMethod(ActivityManager.class, "getCurrentUser") != current) return;
+                                                if (Settings.Secure.getInt(uc.getContentResolver(), "mirror_built_in_display", -1) != 0) return;
+                                                Display cur = dm.getDisplay(id);
+                                                if (!isActiveExternalMonitor(cur)) return;
+                                                Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_SECONDARY_HOME)
+                                                        .setClassName(APP, APP + ".DesktopActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                                ActivityOptions opts = ActivityOptions.makeBasic();
+                                                opts.setLaunchDisplayId(id);
+                                                XposedHelpers.callMethod(uc, "startActivityAsUser", home, opts.toBundle(), user);
+                                            }), 600L);
+                                        } else if (mode == 2) {
+                                            Settings.Secure.putInt(uc.getContentResolver(), "mirror_built_in_display", 1);
+                                            try { XposedHelpers.callMethod(dm, "enableConnectedDisplay", id); } catch (Throwable ignored) {}
+                                        }
+                                        android.os.Bundle extras = new android.os.Bundle();
+                                        extras.putString("uniqueId", uid);
+                                        extras.putInt("preference", pref);
+                                        extras.putInt("mirror", Settings.Secure.getInt(uc.getContentResolver(), "mirror_built_in_display", -1));
+                                        setResult(Activity.RESULT_OK, Integer.toString(pref), extras);
+                                        return;
                                     }
                                     android.os.Bundle extras=new android.os.Bundle(); extras.putString("uniqueId",uid);
                                     setResult(Activity.RESULT_OK,Integer.toString(pref),extras); return;
@@ -592,7 +633,7 @@ final class DesktopQuery {
                     // SystemUI commonly runs as user 0 even for a secondary foreground user.
                     Object all = XposedHelpers.getStaticObjectField(UserHandle.class, "ALL");
                     IntentFilter filter=new IntentFilter(ACTION);
-                    filter.addAction(APP+".QUERY_MONITOR"); filter.addAction(APP+".RESET_MONITOR"); filter.addAction(APP+".LIST_MODE_MONITORS");
+                    filter.addAction(APP+".QUERY_MONITOR"); filter.addAction(APP+".RESET_MONITOR"); filter.addAction(APP+".SET_MONITOR_MODE"); filter.addAction(APP+".LIST_MODE_MONITORS");
                     filter.addAction(BACK);
                     XposedHelpers.callMethod(ui, "registerReceiverAsUser", receiver, all, filter,
                             PERMISSION, null, Context.RECEIVER_EXPORTED);

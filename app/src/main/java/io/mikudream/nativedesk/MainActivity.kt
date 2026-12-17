@@ -112,20 +112,28 @@ import top.yukonga.miuix.kmp.utils.PressFeedbackType
 class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
 
     private data class ConfirmedScreen(val display: Display, val id: Int, val name: String)
-    private data class MonitorChoice(val id: Int, val uniqueId: String, val label: String)
+    private data class MonitorChoice(
+        val id: Int,
+        val uniqueId: String,
+        val name: String,
+        val pref: Int,
+        val currentMirror: Int,
+        val label: String,
+    )
     private data class WidgetChoice(val info: AppWidgetProviderInfo, val label: String)
     private data class AppRuleRow(val entry: AppSearchHelper.AppEntry, val icon: ImageBitmap?, val mode: Int)
 
-    private companion object {
-        val TAB_TITLES = listOf("控制台", "显示与边栏", "应用规则", "设置")
-        val TOUCHPAD_SPEEDS = floatArrayOf(1.0f, 1.6f, 2.3f, 3.2f)
-        val CUSTOM_BG_SWATCHES = intArrayOf(
+    companion object {
+        const val EXTRA_OPEN_MODE_PICKER = "open_mode_picker"
+        private val TAB_TITLES = listOf("控制台", "显示与边栏", "应用规则", "设置")
+        private val TOUCHPAD_SPEEDS = floatArrayOf(1.0f, 1.6f, 2.3f, 3.2f)
+        private val CUSTOM_BG_SWATCHES = intArrayOf(
             0xFF0F172A.toInt(), 0xFF1E1B4B.toInt(), 0xFF064E3B.toInt(),
             0xFF4C0519.toInt(), 0xFF18181B.toInt(), 0xFF172554.toInt(),
         )
-        const val REQ_BIND_WIDGET = 3001
-        const val REQ_CONFIG_WIDGET = 3002
-        const val REQ_CALENDAR = 3003
+        private const val REQ_BIND_WIDGET = 3001
+        private const val REQ_CONFIG_WIDGET = 3002
+        private const val REQ_CALENDAR = 3003
     }
 
     private lateinit var dm: DisplayManager
@@ -168,9 +176,12 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
 
     // Mode picker flow state
     private var pickerBusy by mutableStateOf(false)
-    private var pickerStatus by mutableStateOf("连接物理显示器后，可点击「重选连接模式」重新弹出系统选择框。")
+    private var pickerStatus by mutableStateOf("连接物理显示器后，可随时切换电脑/镜像模式或重选。")
     private var monitorChoices by mutableStateOf<List<MonitorChoice>?>(null)
+    private var modeSheetTarget by mutableStateOf<MonitorChoice?>(null)
+    private var rememberModeChoice by mutableStateOf(false)
     private var reopenConfirmTarget by mutableStateOf<MonitorChoice?>(null)
+    private var pendingModePickerLaunch = false
 
     // DPX state (simplified: status, selfcheck, mode picker only)
     private var dpxSnapshot by mutableStateOf<DpxProtocol.Snapshot?>(null)
@@ -206,12 +217,27 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
         }
         dm = getSystemService(DisplayManager::class.java)
         widgetHost = AppWidgetHost(this, ExternalDashboardPanel.WIDGET_HOST_ID)
+        DpxBridge.init(this)
+        pendingModePickerLaunch = intent?.getBooleanExtra(EXTRA_OPEN_MODE_PICKER, false) == true
         loadPreferencesState()
         loadAppsAsync()
 
         setContent {
             NativeDeskMiuixTheme(uiThemeMode = uiThemeMode) {
                 MainConsoleScreen()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_MODE_PICKER, false)) {
+            pendingModePickerLaunch = true
+            if (resumed) {
+                pendingModePickerLaunch = false
+                intent.removeExtra(EXTRA_OPEN_MODE_PICKER)
+                main.post { listModeMonitors() }
             }
         }
     }
@@ -231,6 +257,11 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
         syncHandsetBlackout()
         refreshDisplaysAndPermissions()
         DpxBridge.refreshSnapshotIfStale(3000L)
+        if (pendingModePickerLaunch) {
+            pendingModePickerLaunch = false
+            intent?.removeExtra(EXTRA_OPEN_MODE_PICKER)
+            main.post { listModeMonitors() }
+        }
     }
 
     override fun onPause() {
@@ -542,6 +573,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
         ++pickerGeneration
         pickerTimeout?.let { main.removeCallbacks(it); pickerTimeout = null }
         monitorChoices = null
+        modeSheetTarget = null
         reopenConfirmTarget = null
         pickerBusy = false
         pickerStatus = message
@@ -593,6 +625,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
             val prefs = b.getIntArray("preferences")
             val uids = b.getStringArray("uniqueIds")
             val names = b.getStringArray("names")
+            val mirrorSetting = b.getInt("mirrorSetting", -1)
             if (ids == null || prefs == null || uids == null || names == null
                 || ids.size != prefs.size || ids.size != uids.size || ids.size != names.size
             ) {
@@ -600,7 +633,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 return@sendModeRequest
             }
             if (ids.isEmpty()) {
-                endPicker("未发现已连接的物理外屏。请先连接显示器，再点按「重选连接模式」。")
+                endPicker("未发现已连接的物理外屏。请先连接显示器，再点按「切换桌面 / 镜像模式」。")
                 return@sendModeRequest
             }
             val built = mutableListOf<MonitorChoice>()
@@ -617,10 +650,118 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                     else -> "偏好未知"
                 }
                 val dispName = names[n]?.takeIf { it.isNotEmpty() } ?: "外屏"
-                built.add(MonitorChoice(ids[n], uid, "$dispName (#${ids[n]}) · $pref"))
+                built.add(MonitorChoice(ids[n], uid, dispName, prefs[n], mirrorSetting, "$dispName (#${ids[n]}) · $pref"))
             }
-            pickerStatus = "请选择要重新询问的物理显示器。"
-            monitorChoices = built
+            pickerBusy = false
+            if (built.size == 1) {
+                val mon = built[0]
+                rememberModeChoice = mon.pref in 1..2
+                modeSheetTarget = mon
+                pickerStatus = "已连接：${mon.label}"
+            } else {
+                pickerStatus = "请选择要切换模式或重新询问的物理显示器。"
+                monitorChoices = built
+            }
+        }
+    }
+
+    private fun reopenOrSoftReplug(choice: MonitorChoice) {
+        modeSheetTarget = null
+        sendModeRequest(
+            modeRequest("REOPEN_MODE_PICKER")
+                .putExtra("displayId", choice.id)
+                .putExtra("uniqueId", choice.uniqueId),
+            "正在请求系统连接窗口…",
+        ) { code, result, _ ->
+            if (code == RESULT_OK) {
+                endPicker("已显示系统模式选择窗口。请在该窗口选择桌面或镜像。")
+                return@sendModeRequest
+            }
+            if ("unsupported" != result && "no_pending" != result) {
+                endPicker("未能确认系统窗口已显示。请检查显示器连接后重试。")
+                return@sendModeRequest
+            }
+            sendModeRequest(
+                modeRequest("RESET_MONITOR")
+                    .putExtra("displayId", choice.id)
+                    .putExtra("uniqueId", choice.uniqueId),
+                "正在清除记住选择并触发免拔线重连…",
+            ) { rCode, rResult, rb ->
+                val ok = rCode == RESULT_OK && "0" == rResult && rb != null && choice.uniqueId == rb.getString("uniqueId")
+                if (!ok) {
+                    pickerBusy = false
+                    pickerStatus = "当前无法直接重开系统选择框。"
+                    reopenConfirmTarget = choice
+                    return@sendModeRequest
+                }
+                pickerBusy = true
+                pickerStatus = "已清除记住选择，正在触发 DP 软重插…"
+                DpxBridge.softReplug { res ->
+                    if (isFinishing || isDestroyed) return@softReplug
+                    if (res.ok) {
+                        endPicker("已重置为每次询问并触发软重插，系统连接选择窗口即将弹出。")
+                        main.postDelayed({ if (!isFinishing && !isDestroyed) refreshDisplaysAndPermissions() }, 1800)
+                    } else {
+                        val reason = res.output.lines().firstOrNull { it.isNotBlank() }.orEmpty()
+                        endPicker("已清除记住选择，但无法软重插（$reason）。请拔插一次显示器后选择桌面或镜像。")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun switchMonitorMode(choice: MonitorChoice, targetMode: Int, remember: Boolean) {
+        modeSheetTarget = null
+        val modeLabel = if (targetMode == 1) "电脑模式" else "镜像模式"
+        sendModeRequest(
+            modeRequest("SET_MONITOR_MODE")
+                .putExtra("displayId", choice.id)
+                .putExtra("uniqueId", choice.uniqueId)
+                .putExtra("mode", targetMode)
+                .putExtra("remember", remember),
+            "正在切换至$modeLabel…",
+        ) { code, _, _ ->
+            if (code == RESULT_OK) {
+                val checkToken = ++pickerGeneration
+                pickerBusy = true
+                pickerStatus = "已下发${modeLabel}，正在确认显示状态…"
+                main.postDelayed({
+                    if (!pickerActive(checkToken)) return@postDelayed
+                    val d = dm.getDisplay(choice.id)
+                    NativeOutput.confirm(this, d) { confirmed ->
+                        if (!pickerActive(checkToken)) return@confirm
+                        val transitioned = (targetMode == 1 && confirmed) || (targetMode == 2 && !confirmed)
+                        if (transitioned) {
+                            endPicker(if (targetMode == 1) "已切换为电脑模式（扩展桌面）。" else "已切换为镜像模式。")
+                            refreshDisplaysAndPermissions()
+                        } else {
+                            pickerStatus = "正在通过 DP 软重插应用$modeLabel…"
+                            DpxBridge.softReplug { res ->
+                                if (isFinishing || isDestroyed) return@softReplug
+                                if (res.ok) {
+                                    endPicker("已切换并触发软重插，正在进入$modeLabel…")
+                                    main.postDelayed({ if (!isFinishing && !isDestroyed) refreshDisplaysAndPermissions() }, 2000)
+                                } else {
+                                    endPicker("已写入${modeLabel}偏好，请拔插一次显示器生效。")
+                                }
+                            }
+                        }
+                    }
+                }, 900)
+                return@sendModeRequest
+            }
+            pickerBusy = true
+            pickerStatus = "系统界面模块暂未就绪，正在尝试 Root 回退切换$modeLabel…"
+            DpxBridge.setMirrorSettingFallback(targetMode == 2, true) { res ->
+                if (isFinishing || isDestroyed) return@setMirrorSettingFallback
+                val firstLine = res.output.lines().firstOrNull { it.isNotBlank() }.orEmpty()
+                if (res.ok) {
+                    endPicker("已尝试切换至${modeLabel}（$firstLine；若需完整每屏记忆请更新模块后重启手机）。")
+                    main.postDelayed({ if (!isFinishing && !isDestroyed) refreshDisplaysAndPermissions() }, 2000)
+                } else {
+                    endPicker("无法切换至${modeLabel}（$firstLine）。请确认已启用模块并重启手机。")
+                }
+            }
         }
     }
 
@@ -640,6 +781,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 endPicker("未能确认系统窗口已显示。请检查显示器连接后重试。")
                 return@sendModeRequest
             }
+            pickerBusy = false
             pickerStatus = "当前无法直接打开系统连接窗口。"
             reopenConfirmTarget = choice
         }
@@ -822,6 +964,13 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                     )
                 }
 
+                Spacer(Modifier.height(12.dp))
+                MiuixFullButton(
+                    text = "切换桌面 / 镜像模式",
+                    onClick = ::listModeMonitors,
+                    enabled = !pickerBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Spacer(Modifier.height(10.dp))
                 MiuixFullButton(
                     text = "刷新显示状态",
@@ -1591,7 +1740,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 val (badgeLabel, badgeColor) = when {
                     snap == null -> "未查询" to Color(0xFF64748B)
                     !snap.rootAvailable -> "无 Root" to Color(0xFFFF453A)
-                    !snap.moduleInstalled -> "未安装 DPX" to Color(0xFF64748B)
+                    !snap.moduleInstalled -> "未就绪" to Color(0xFF64748B)
                     snap.holdOn -> "保持中" to Color(0xFF30D158)
                     snap.connected -> "已连接" to MiuixTheme.colorScheme.primary
                     else -> "未接屏" to Color(0xFF64748B)
@@ -1602,7 +1751,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "外屏分辨率与高刷（DPX）",
+                        text = "外屏分辨率与高刷（DPX 2.0）",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,
@@ -1620,7 +1769,7 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
 
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "实验性 Root 模块功能，依赖 /data/adb/modules/dpx，仅建议在已验证 HyperOS 固件上使用。",
+                    text = "内置 DPX 2.0 零注入引擎（无需 Frida 与外置模块，仅需 Root 授权；切换会触发约 1 秒软 HPD 重连），仅建议在已验证 HyperOS 固件上使用。",
                     fontSize = 12.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     lineHeight = 17.sp,
@@ -1629,9 +1778,9 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                 Spacer(Modifier.height(8.dp))
 
                 val summaryText = when {
-                    snap == null -> "点击「刷新 DPX 状态」检测 Root 权限与 /data/adb/modules/dpx 模块。"
+                    snap == null -> "点击「刷新 DPX 状态」检测 Root 权限并同步内置 DPX 2.0 运行环境。"
                     !snap.rootAvailable -> "未获取到 Root (su) 权限。请在 KernelSU 中授权 NativeDesk 后点刷新。"
-                    !snap.moduleInstalled -> "未检测到 /data/adb/modules/dpx 模块；其余 NativeDesk 功能可正常使用。"
+                    !snap.moduleInstalled -> "内置 DPX 2.0 脚本尚未就绪，请点击「刷新 DPX 状态」重试。"
                     !snap.connected -> {
                         val ver = snap.moduleVersion.ifEmpty { "DPX" }.let { if (it == "DPX") "DPX" else "DPX $it" }
                         "$ver · 未检测到外接 DP 流（${snap.error.ifEmpty { "no_display" }}）" +
@@ -1866,13 +2015,107 @@ class MainActivity : ComponentActivity(), DisplayManager.DisplayListener {
                     monitors.forEach { mon ->
                         BasicComponent(
                             title = mon.label,
-                            onClick = { if (pickerActive(mToken)) reopenMode(mon) },
+                            onClick = {
+                                if (pickerActive(mToken)) {
+                                    monitorChoices = null
+                                    rememberModeChoice = mon.pref in 1..2
+                                    modeSheetTarget = mon
+                                    pickerStatus = "已选定：${mon.label}"
+                                }
+                            },
                         )
                     }
                     Spacer(Modifier.height(10.dp))
                     MiuixFullButton(
                         text = "取消",
                         onClick = { if (pickerActive(mToken)) endPicker("已取消。") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+
+        // 5b. Connected Monitor Mode Switcher OverlayBottomSheet
+        val sheetMon = modeSheetTarget
+        val sToken = pickerGeneration
+        OverlayBottomSheet(
+            show = sheetMon != null,
+            title = "切换外屏连接模式",
+            onDismissRequest = {
+                if (pickerActive(sToken)) {
+                    modeSheetTarget = null
+                    endPicker("已取消。")
+                }
+            },
+        ) {
+            if (sheetMon != null) {
+                val curModeDesc = when (sheetMon.currentMirror) {
+                    0 -> "电脑模式"
+                    1 -> "镜像模式"
+                    else -> if (confirmedScreens.any { it.id == sheetMon.id }) "电脑模式" else "未确认 / 镜像"
+                }
+                val prefDesc = when (sheetMon.pref) {
+                    1 -> "已记住电脑"
+                    2 -> "已记住镜像"
+                    0 -> "每次询问"
+                    else -> "未知"
+                }
+                Column(modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
+                    Text(
+                        text = "${sheetMon.name} (#${sheetMon.id}) · 当前：$curModeDesc · 偏好：$prefDesc",
+                        fontSize = 12.5.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    SwitchPreference(
+                        title = "记住此显示器模式",
+                        summary = "关闭时下次插屏仍询问桌面或镜像",
+                        checked = rememberModeChoice,
+                        onCheckedChange = { rememberModeChoice = it },
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    MiuixFullButton(
+                        text = "重新弹出系统选择窗（免拔线）",
+                        onClick = { if (pickerActive(sToken)) reopenOrSoftReplug(sheetMon) },
+                        primary = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MiuixFullButton(
+                            text = "切至电脑模式",
+                            onClick = { if (pickerActive(sToken)) switchMonitorMode(sheetMon, 1, rememberModeChoice) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MiuixFullButton(
+                            text = "切至镜像模式",
+                            onClick = { if (pickerActive(sToken)) switchMonitorMode(sheetMon, 2, rememberModeChoice) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    MiuixFullButton(
+                        text = "仅清除记住选择（手动拔插）",
+                        onClick = {
+                            if (pickerActive(sToken)) {
+                                modeSheetTarget = null
+                                resetMode(sheetMon)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    MiuixFullButton(
+                        text = "取消",
+                        onClick = {
+                            if (pickerActive(sToken)) {
+                                modeSheetTarget = null
+                                endPicker("已取消。")
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

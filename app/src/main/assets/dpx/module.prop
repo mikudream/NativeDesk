@@ -1,0 +1,6 @@
+id=dpx
+name=外接屏幕高刷解锁
+version=2.0
+versionCode=200
+author=月见里幽瞳、DeepSeekFlash、GPT-6.1-sol
+description=当前状态：待连接。零注入外屏高刷解锁（基于高通原生属性与软HPD，无Frida注入），支持分辨率/刷新率/8&10bit选择、目标保持、断屏清理及任意档位默认内屏120Hz调度绕行。开机不自动切档。

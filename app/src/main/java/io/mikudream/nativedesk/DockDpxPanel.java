@@ -13,7 +13,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import static io.mikudream.nativedesk.HyperUi.dp;
 
-/** External overlay panel bridging the Root DPX module (/data/adb/modules/dpx) onto the desktop Dock. */
+/** External overlay panel bridging the built-in DPX 2.0 zero-injection scripts onto the desktop Dock. */
 final class DockDpxPanel extends LinearLayout {
     private static final int TITLE = 0xFFF8FAFC, SUB = 0xFFCBD5E1;
 
@@ -25,10 +25,11 @@ final class DockDpxPanel extends LinearLayout {
 
     private DpxProtocol.Snapshot currentSnap;
     private boolean opBusy;
-    private String lastMsg = "准备就绪；需要 Root 授权与 /data/adb/modules/dpx 模块。";
+    private String lastMsg = "准备就绪；内置 DPX 2.0 零注入引擎（仅需 Root 授权，切换时会有约 1 秒软 HPD 重连）。";
 
     DockDpxPanel(Context externalWindowContext, Runnable onClose) {
         super(externalWindowContext);
+        DpxBridge.init(externalWindowContext);
         Context ctx = externalWindowContext;
         this.expected = ctx.getDisplay();
         this.onClose = onClose;
@@ -187,9 +188,9 @@ final class DockDpxPanel extends LinearLayout {
             return;
         }
         if (!s.moduleInstalled) {
-            headerStatus.setText("未检测到 DPX 模块");
-            setBadge(holdBadge, "未安装", 0xFF64748B);
-            linkInfoView.setText("未找到 /data/adb/modules/dpx/bin/dpxctl.sh。请在 Root 管理器刷入 dpx 模块并重启。");
+            headerStatus.setText("内置 DPX 运行脚本未同步");
+            setBadge(holdBadge, "未就绪", 0xFF64748B);
+            linkInfoView.setText("内置 DPX 2.0 脚本尚未就绪，请确认 Root 授权后点击右上角刷新重试。");
             modeListView.render(s);
             updateControlsEnabled();
             return;

@@ -95,6 +95,10 @@ public final class DockService extends Service implements DisplayManager.Display
     private boolean cursorVisible;
     private final Runnable hideCursorTask = () -> setCursorVisible(false);
 
+    private final DockRebindState rebindState = new DockRebindState();
+    private final Runnable rebindTimeout = this::onRebindTimeout;
+    private final Runnable rebindRetry = this::attemptRebindScan;
+
     private final class BlackoutSession implements HandsetPanelControl.Session {
         private final int external = id;
         private final HandsetBlackoutWindow window = new HandsetBlackoutWindow(DockService.this,
@@ -349,6 +353,7 @@ public final class DockService extends Service implements DisplayManager.Display
     @Override public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        DpxBridge.init(this);
         dm = getSystemService(DisplayManager.class);
         dm.registerDisplayListener(this, main);
         android.content.IntentFilter lifecycle = new android.content.IntentFilter(Intent.ACTION_SCREEN_OFF);
@@ -365,32 +370,124 @@ public final class DockService extends Service implements DisplayManager.Display
         return PendingIntent.getBroadcast(this, code, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
+    private Notification buildNotification(String text) {
+        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, DockService.class).setAction(STOP),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setContentTitle("NativeDesk · 外屏 Dock")
+                .setContentText(text)
+                .setOngoing(true).setOnlyAlertOnce(true)
+                .addAction(new Notification.Action.Builder(null, "触摸板", internalAction(10, ControlReceiver.ACTION_OPEN_TOUCHPAD)).build())
+                .addAction(new Notification.Action.Builder(null, "黑屏", internalAction(11, ControlReceiver.ACTION_TOGGLE_BLACKOUT)).build())
+                .addAction(new Notification.Action.Builder(null, "关闭 Dock", stop).build())
+                .build();
+    }
+
+    private void updateNotification(String text) {
+        try {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) nm.notify(NOTIFICATION, buildNotification(text));
+        } catch (RuntimeException ignored) {}
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || STOP.equals(intent.getAction())) { stopDock(); return START_NOT_STICKY; }
         int next = intent.getIntExtra(DISPLAY, -1);
+        rebindState.reset();
+        main.removeCallbacks(rebindTimeout);
+        main.removeCallbacks(rebindRetry);
         try {
-            PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, DockService.class).setAction(STOP),
-                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            Notification note = new Notification.Builder(this, CHANNEL)
-                    .setSmallIcon(android.R.drawable.ic_menu_view)
-                    .setContentTitle("NativeDesk · 外屏 Dock")
-                    .setContentText("已激活物理扩展屏 Display #" + next)
-                    .setOngoing(true).setOnlyAlertOnce(true)
-                    .addAction(new Notification.Action.Builder(null, "触摸板", internalAction(10, ControlReceiver.ACTION_OPEN_TOUCHPAD)).build())
-                    .addAction(new Notification.Action.Builder(null, "黑屏", internalAction(11, ControlReceiver.ACTION_TOGGLE_BLACKOUT)).build())
-                    .addAction(new Notification.Action.Builder(null, "关闭 Dock", stop).build())
-                    .build();
-            startForeground(NOTIFICATION, note);
+            startForeground(NOTIFICATION, buildNotification("已激活物理扩展屏 Display #" + next));
         } catch (RuntimeException denied) { stopDock(); return START_NOT_STICKY; }
         if (id != next) { ++generation; pending = false; detach(); }
         id = next; checkOwnership();
         return START_NOT_STICKY;
     }
 
+    private Display findFallbackExternal(int excludeId) {
+        if (dm == null) return null;
+        for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+            if (d != null && d.isValid() && d.getDisplayId() > Display.DEFAULT_DISPLAY
+                    && d.getDisplayId() != excludeId && DesktopActivity.valid(this, d)) {
+                return d;
+            }
+        }
+        for (Display d : dm.getDisplays()) {
+            if (d != null && d.isValid() && d.getDisplayId() > Display.DEFAULT_DISPLAY
+                    && d.getDisplayId() != excludeId && DesktopActivity.valid(this, d)) {
+                return d;
+            }
+        }
+        return null;
+    }
+
+    private void beginRebindWindow(int lostId) {
+        if (!Settings.canDrawOverlays(this)) { stopDock(); return; }
+        main.removeCallbacks(audit);
+        main.removeCallbacks(rebindRetry);
+        ++generation; pending = false; detach();
+        Display alt = findFallbackExternal(lostId);
+        if (alt != null) {
+            rebindToDisplay(alt.getDisplayId());
+            return;
+        }
+        id = -1;
+        long now = SystemClock.uptimeMillis();
+        rebindState.beginWindow(lostId, now);
+        if (rebindState.isExpired(now)) { stopDock(); return; }
+        updateNotification("外屏已断开，等待短断重连…");
+        main.removeCallbacks(rebindTimeout);
+        main.postDelayed(rebindTimeout, Math.max(200L, rebindState.remainingMs(now)));
+        main.postDelayed(rebindRetry, DockRebindState.REBIND_RETRY_MS);
+    }
+
+    private void rebindToDisplay(int nextId) {
+        if (nextId <= Display.DEFAULT_DISPLAY || !Settings.canDrawOverlays(this)) { stopDock(); return; }
+        main.removeCallbacks(rebindRetry);
+        if (id != nextId) {
+            ++generation; pending = false; detach();
+            id = nextId;
+        }
+        updateNotification("正在重连物理扩展屏 Display #" + nextId);
+        checkOwnership();
+    }
+
+    private void attemptRebindScan() {
+        if (!rebindState.isActive()) return;
+        long now = SystemClock.uptimeMillis();
+        if (rebindState.isExpired(now)) { onRebindTimeout(); return; }
+        Display cand = id > 0 ? target() : null;
+        if (cand == null || !cand.isValid() || !DesktopActivity.valid(this, cand)) {
+            cand = findFallbackExternal(-1);
+        }
+        if (cand != null) {
+            rebindToDisplay(cand.getDisplayId());
+        } else {
+            main.removeCallbacks(rebindRetry);
+            main.postDelayed(rebindRetry, DockRebindState.REBIND_RETRY_MS);
+        }
+    }
+
+    private void onRebindTimeout() {
+        if (!rebindState.isActive()) return;
+        Display cand = findFallbackExternal(-1);
+        if (cand != null && mounted && id == cand.getDisplayId()) {
+            rebindState.onConfirmed();
+            return;
+        }
+        stopDock();
+    }
+
     private final Runnable audit = this::checkOwnership;
     private void checkOwnership() {
+        if (!Settings.canDrawOverlays(this)) { stopDock(); return; }
         Display d = target();
-        if (d == null || !d.isValid() || !Settings.canDrawOverlays(this)) { stopDock(); return; }
+        if (d == null || !d.isValid() || d.getState() != Display.STATE_ON) {
+            if (rebindState.isExpired(SystemClock.uptimeMillis())) stopDock();
+            else beginRebindWindow(id);
+            return;
+        }
         if (strip != null && !DesktopActivity.valid(this, d)) detach();
         if (pending) return;
         pending = true;
@@ -398,7 +495,29 @@ public final class DockService extends Service implements DisplayManager.Display
         NativeOutput.confirm(this, d, ok -> {
             if (request != generation || id != d.getDisplayId()) return;
             pending = false;
-            if (!Boolean.TRUE.equals(ok)) { stopDock(); return; }
+            if (!Boolean.TRUE.equals(ok)) {
+                long now = SystemClock.uptimeMillis();
+                if (rebindState.shouldRetryOnConfirmFailure(now)) {
+                    Display cur = target();
+                    if (cur == null || !cur.isValid()) beginRebindWindow(id);
+                    else {
+                        main.removeCallbacks(rebindRetry);
+                        main.postDelayed(rebindRetry, DockRebindState.REBIND_RETRY_MS);
+                    }
+                    return;
+                }
+                Display alt = findFallbackExternal(id);
+                if (alt != null) { rebindToDisplay(alt.getDisplayId()); return; }
+                stopDock();
+                return;
+            }
+            if (rebindState.isActive()) {
+                rebindState.onConfirmed();
+                main.removeCallbacks(rebindTimeout);
+                main.removeCallbacks(rebindRetry);
+                updateNotification("已激活物理扩展屏 Display #" + id);
+                DpxBridge.refreshSnapshotIfStale(0L);
+            }
             if (refresh()) {
                 statusBarSession(dockPreferences(this).getBoolean(HIDE_STATUS_BAR, true));
                 updateBlackout(false);
@@ -410,8 +529,13 @@ public final class DockService extends Service implements DisplayManager.Display
     private Display target() { return id > 0 ? dm.getDisplay(id) : null; }
 
     private boolean refresh() {
+        if (!Settings.canDrawOverlays(this)) { stopDock(); return false; }
         Display d = target();
-        if (!DesktopActivity.valid(this, d) || !Settings.canDrawOverlays(this)) { stopDock(); return false; }
+        if (!DesktopActivity.valid(this, d)) {
+            if (rebindState.isExpired(SystemClock.uptimeMillis())) stopDock();
+            else beginRebindWindow(id);
+            return false;
+        }
         if (mounted && strip != null && strip.isAttachedToWindow()) return true;
         detach();
         try {
@@ -1164,6 +1288,7 @@ public final class DockService extends Service implements DisplayManager.Display
                     @Override public boolean isSplitActive() { return splitState.active; }
                     @Override public void switchInputDisplay() { DockService.this.toggleInputDisplay(); }
                     @Override public boolean isInputOnExternal() { return inputOnExternal; }
+                    @Override public void requestModeSwitch(int mode) { DockService.this.requestModeSwitchFromPanel(mode); }
                 }, this::closePanel);
                 case APPS -> new DockAppsPanel(ctx, display, this::closePanel);
                 case TASKS -> new ExternalTasks(ctx, display, this::closePanel);
@@ -1210,6 +1335,118 @@ public final class DockService extends Service implements DisplayManager.Display
         scheduleCollapse();
     }
 
+    private void openHandsetModePicker() {
+        try {
+            Intent i = new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(MainActivity.EXTRA_OPEN_MODE_PICKER, true);
+            android.app.ActivityOptions opts = android.app.ActivityOptions.makeBasic();
+            opts.setLaunchDisplayId(Display.DEFAULT_DISPLAY);
+            startActivity(i, opts.toBundle());
+        } catch (RuntimeException ignored) {
+            Toast.makeText(this, "请在手机端 NativeDesk 点击「切换桌面 / 镜像模式」", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void requestModeSwitchFromPanel(int mode) {
+        final int targetId = id;
+        if (targetId <= Display.DEFAULT_DISPLAY) return;
+        Intent listReq = new Intent("io.mikudream.nativedesk.LIST_MODE_MONITORS")
+                .setPackage("com.android.systemui")
+                .putExtra("issued", SystemClock.elapsedRealtime());
+        try {
+            sendOrderedBroadcast(listReq, null, new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent ignored) {
+                    Bundle extras = getResultExtras(false);
+                    String matchedUid = null;
+                    if (getResultCode() == Activity.RESULT_OK && extras != null) {
+                        int[] ids = extras.getIntArray("displayIds");
+                        String[] uids = extras.getStringArray("uniqueIds");
+                        if (ids != null && uids != null && ids.length == uids.length) {
+                            for (int n = 0; n < ids.length; n++) {
+                                if (ids[n] == targetId && uids[n] != null && !uids[n].isEmpty()) {
+                                    matchedUid = uids[n];
+                                    break;
+                                }
+                            }
+                            if (matchedUid == null && ids.length == 1 && uids[0] != null && !uids[0].isEmpty()) {
+                                matchedUid = uids[0];
+                            }
+                        }
+                    }
+                    if (matchedUid == null) {
+                        if (mode == 2) {
+                            Toast.makeText(DockService.this, "正在通过 Root 切换至镜像模式…", Toast.LENGTH_SHORT).show();
+                            DpxBridge.setMirrorSettingFallback(true, true, res ->
+                                    Toast.makeText(DockService.this,
+                                            res.ok ? "已触发切换镜像模式" : "切换镜像模式未成功，请解锁手机后重试",
+                                            Toast.LENGTH_SHORT).show());
+                        } else {
+                            openHandsetModePicker();
+                        }
+                        return;
+                    }
+                    final String uid = matchedUid;
+                    if (mode == 0) {
+                        Intent resetReq = new Intent("io.mikudream.nativedesk.RESET_MONITOR")
+                                .setPackage("com.android.systemui")
+                                .putExtra("displayId", targetId)
+                                .putExtra("uniqueId", uid)
+                                .putExtra("issued", SystemClock.elapsedRealtime());
+                        sendOrderedBroadcast(resetReq, null, new BroadcastReceiver() {
+                            @Override public void onReceive(Context c2, Intent i2) {
+                                if (getResultCode() == Activity.RESULT_OK && "0".equals(getResultData())) {
+                                    Toast.makeText(DockService.this, "正在触发软重插以重选桌面/镜像…", Toast.LENGTH_SHORT).show();
+                                    DpxBridge.softReplug(res -> {
+                                        if (!res.ok) openHandsetModePicker();
+                                    });
+                                } else {
+                                    openHandsetModePicker();
+                                }
+                            }
+                        }, main, Activity.RESULT_CANCELED, null, null);
+                    } else if (mode == 2) {
+                        Intent setReq = new Intent("io.mikudream.nativedesk.SET_MONITOR_MODE")
+                                .setPackage("com.android.systemui")
+                                .putExtra("displayId", targetId)
+                                .putExtra("uniqueId", uid)
+                                .putExtra("mode", 2)
+                                .putExtra("remember", true)
+                                .putExtra("issued", SystemClock.elapsedRealtime());
+                        sendOrderedBroadcast(setReq, null, new BroadcastReceiver() {
+                            @Override public void onReceive(Context c2, Intent i2) {
+                                if (getResultCode() == Activity.RESULT_OK) {
+                                    main.postDelayed(() -> {
+                                        Display cur = target();
+                                        NativeOutput.confirm(DockService.this, cur, ok -> {
+                                            if (Boolean.TRUE.equals(ok)) {
+                                                Toast.makeText(DockService.this, "正在软重插以切换至镜像模式…", Toast.LENGTH_SHORT).show();
+                                                DpxBridge.softReplug(res -> {
+                                                    if (!res.ok) {
+                                                        Toast.makeText(DockService.this, "已设为镜像偏好，请拔插一次显示器生效", Toast.LENGTH_SHORT).show();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }, 800L);
+                                } else {
+                                    Toast.makeText(DockService.this, "正在切换至镜像模式…", Toast.LENGTH_SHORT).show();
+                                    DpxBridge.setMirrorSettingFallback(true, true, res ->
+                                            Toast.makeText(DockService.this,
+                                                    res.ok ? "已触发切换镜像模式" : "切换失败，请更新模块并重启后重试",
+                                                    Toast.LENGTH_SHORT).show());
+                                }
+                            }
+                        }, main, Activity.RESULT_CANCELED, null, null);
+                    }
+                }
+            }, main, Activity.RESULT_CANCELED, null, null);
+        } catch (RuntimeException unavailable) {
+            if (mode == 2) DpxBridge.setMirrorSettingFallback(true, true, null);
+            else openHandsetModePicker();
+        }
+    }
+
     private void detach() {
         BlackoutSession old = blackout; blackout = null;
         if (old != null) { HandsetPanelControl.withdraw(old); old.window.close(); }
@@ -1233,14 +1470,29 @@ public final class DockService extends Service implements DisplayManager.Display
         dockWindow = null; dockLp = null; strip = null; wm = null; extCtx = null; mounted = false;
     }
 
-    private void stopDock() { ++generation; pending = false; main.removeCallbacks(audit); detach(); id = -1; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); }
+    private void stopDock() {
+        rebindState.reset();
+        main.removeCallbacks(rebindTimeout);
+        main.removeCallbacks(rebindRetry);
+        ++generation; pending = false; main.removeCallbacks(audit); detach(); id = -1;
+        stopForeground(STOP_FOREGROUND_REMOVE); stopSelf();
+    }
 
     @Override public void onDisplayChanged(int changed) {
         if (changed == Display.DEFAULT_DISPLAY) updateBlackout(false);
         if (changed == id && id > 0) { updateBlackout(false); checkOwnership(); repositionDashboard(); }
+        else if (rebindState.isActive() && changed > Display.DEFAULT_DISPLAY) attemptRebindScan();
     }
-    @Override public void onDisplayRemoved(int removed) { if (removed == id) stopDock(); else updateBlackout(true); }
-    @Override public void onDisplayAdded(int added) { updateBlackout(true); }
+    @Override public void onDisplayRemoved(int removed) {
+        if (removed == id && id > 0) beginRebindWindow(removed);
+        else updateBlackout(true);
+    }
+    @Override public void onDisplayAdded(int added) {
+        updateBlackout(true);
+        if (added > Display.DEFAULT_DISPLAY && (rebindState.isActive() || id <= 0 || !mounted)) {
+            attemptRebindScan();
+        }
+    }
     @Override public void onSharedPreferenceChanged(SharedPreferences prefs, String key) {
         if (id > 0) {
             if ("autohide".equals(key)) scheduleCollapse();
@@ -1257,6 +1509,9 @@ public final class DockService extends Service implements DisplayManager.Display
     @Override public IBinder onBind(Intent i) { return null; }
     @Override public void onDestroy() {
         if (activeInstance == this) activeInstance = null;
+        rebindState.reset();
+        main.removeCallbacks(rebindTimeout);
+        main.removeCallbacks(rebindRetry);
         ++generation; pending = false; detach(); id = -1; main.removeCallbacksAndMessages(null);
         dm.unregisterDisplayListener(this); unregisterReceiver(handsetLifecycle);
         getSharedPreferences(STORE, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(this);

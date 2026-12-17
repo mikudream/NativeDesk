@@ -67,6 +67,31 @@ public final class DpxBridgeCheck {
         DpxProtocol.Snapshot noRoot = DpxProtocol.parseCombinedProbe(1, "Permission denied");
         check(!noRoot.rootAvailable && "no_root".equals(noRoot.error), "no root rejected");
 
+        // 4b. Built-in DPX 2.0 (200) zero-injection combined probe
+        String dpx20 = ""
+                + "===DPX_BEGIN===\n"
+                + "===DPX_PROP===\n"
+                + "id=dpx\n"
+                + "version=2.0\n"
+                + "versionCode=200\n"
+                + "===DPX_HOLD===\n"
+                + "2560 1440 144 24\n"
+                + "===DPX_MODES===\n"
+                + "#LINK 4 5400 21600 900 720 24 resolution\n"
+                + "#CURRENT 2560x1440@144Hz 24\n"
+                + "#HOLD on\n"
+                + "#MODE 2560 1440 144 580070 24 1 1\n"
+                + "===DPX_PACE===\n"
+                + "#PACE120 on 0 1 1 0\n"
+                + "===DPX_DIAG===\n"
+                + "#LIMIT DP链路(8bit) 900000\n"
+                + "===DPX_END===\n";
+        DpxProtocol.Snapshot s20 = DpxProtocol.parseCombinedProbe(0, dpx20);
+        check(s20.rootAvailable && s20.moduleInstalled && s20.connected && s20.holdOn, "dpx 2.0 flags");
+        check("2.0 (200)".equals(s20.moduleVersion), "dpx 2.0 version: " + s20.moduleVersion);
+        check("2560×1440 · 149dpi · 144Hz · 8bit".equals(DpxProtocol.formatDisplayReadout(s20, 149)),
+                "dpx 2.0 readout: " + DpxProtocol.formatDisplayReadout(s20, 149));
+
         // 5. Bit-depth grouping, pixel & refresh-rate sorting, resolution tags
         java.util.List<DpxProtocol.ModeItem> unsorted = java.util.Arrays.asList(
                 new DpxProtocol.ModeItem(800, 600, 60, 40000, 24, true, false),

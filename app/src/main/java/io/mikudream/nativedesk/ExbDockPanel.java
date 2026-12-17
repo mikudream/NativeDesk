@@ -37,6 +37,7 @@ final class ExbDockPanel extends LinearLayout {
         boolean isSplitActive();
         void switchInputDisplay();
         boolean isInputOnExternal();
+        void requestModeSwitch(int mode);
     }
 
     private final Display target;
@@ -50,7 +51,8 @@ final class ExbDockPanel extends LinearLayout {
     private final QuickTile tileWifi, tileBt, tileTouchpad, tileAirplane, tileTools, tilePowerSave;
     private final SeekBar volume;
     private final ImageView volIcon;
-    private final TextView pin, cursorChip, inputChip, splitChip, dashChip, blackoutBtn, batteryText;
+    private final TextView pin, cursorChip, inputChip, splitChip, dashChip, blackoutBtn, modeChip, batteryText;
+    private final LinearLayout modeSubRow;
     private final MiniBatteryView batteryView;
     private boolean dragging;
 
@@ -186,9 +188,9 @@ final class ExbDockPanel extends LinearLayout {
         TextView dpxChip = chip(actions, "高刷显示", () -> host.openPanel(DockService.Panel.DPX));
         HyperUi.setStartIcon(dpxChip, HyperUi.ICON_RATIO, 0xFFD8DEE9, 13, 4);
 
-        // Row D: Handset Blackout
+        // Row D: Handset Blackout + Display Mode Switch
         LinearLayout blkRow = row(body);
-        blackoutBtn = chip(blkRow, "手机屏幕黑屏", () -> {
+        blackoutBtn = chip(blkRow, "手机黑屏", () -> {
             if (blackout != null && blackout.available()) {
                 boolean show = !blackout.showing();
                 if (!blackout.setShowing(show)) unavailable();
@@ -196,6 +198,17 @@ final class ExbDockPanel extends LinearLayout {
             } else {
                 unavailable();
             }
+        });
+        modeChip = chip(blkRow, "桌面 / 镜像", null);
+        modeSubRow = row(body);
+        modeSubRow.setVisibility(GONE);
+        chip(modeSubRow, "切至镜像模式", () -> { close.run(); host.requestModeSwitch(2); });
+        chip(modeSubRow, "重选连接模式", () -> { close.run(); host.requestModeSwitch(0); });
+        modeChip.setFocusable(true);
+        modeChip.setOnClickListener(v -> {
+            if (!active()) return;
+            modeSubRow.setVisibility(modeSubRow.getVisibility() == VISIBLE ? GONE : VISIBLE);
+            sample();
         });
 
         // Footer bar
@@ -341,9 +354,13 @@ final class ExbDockPanel extends LinearLayout {
         HyperUi.setStartIcon(cursorChip, HyperUi.ICON_TOUCHPAD, cur ? Color.WHITE : 0xFFD8DEE9, 13, 4);
 
         boolean blk = blackout != null && blackout.showing();
-        blackoutBtn.setText(blk ? "主屏已黑屏极暗 · 点此恢复" : "一键黑屏（遮罩 + 最低亮度）");
+        blackoutBtn.setText(blk ? "主屏已黑屏 · 恢复" : "手机黑屏");
         HyperUi.styleHyperChip(blackoutBtn, blk);
         HyperUi.setStartIcon(blackoutBtn, HyperUi.ICON_MOON, blk ? Color.WHITE : 0xFFD8DEE9, 13, 4);
+
+        boolean modeExpanded = modeSubRow.getVisibility() == VISIBLE;
+        HyperUi.styleHyperChip(modeChip, modeExpanded);
+        HyperUi.setStartIcon(modeChip, HyperUi.ICON_SWAP, modeExpanded ? Color.WHITE : 0xFFD8DEE9, 13, 4);
 
         int pct = battery == null ? -1 : battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
         boolean charging = battery != null && battery.isCharging();
